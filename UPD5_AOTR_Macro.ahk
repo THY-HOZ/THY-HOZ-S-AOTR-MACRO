@@ -19,11 +19,11 @@ try ProcessSetPriority("High")                     ; the OBJECTIVES watcher keep
 DllCall("winmm\timeBeginPeriod", "UInt", 1)        ; 1 ms timer resolution, so Sleep 1 really is ~1 ms
 OnExit(ReleaseTimer)
 ; ---- updates: the script asks this page for the newest version number (version.txt). A higher number = a new release. ----
-ScriptVersion := "5.8"                             ; this script is UPDATE 5.1 (a number like 5.1 or 6; version.txt on GitHub holds the newest one)
+ScriptVersion := "5.9"                             ; this script is UPDATE 5.1 (a number like 5.1 or 6; version.txt on GitHub holds the newest one)
 UpdateVerUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/version.txt"
 UpdateScriptUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/UPD5_AOTR_Macro.ahk"
 
-;  BUILT-IN MACRO: F10 records your keys, F8 plays / stops them (loops). Presets by name (Outskirts, Female Titan ...).
+;  BUILT-IN MACRO: F10 records keyboard and mouse input, F8 plays / stops it (loops). Presets by name (Outskirts, Female Titan ...).
 ;  Switch on "Built-in macro (no TinyTask)" in the app; TinyTask is then not needed.
 ; =====================================================================
 ;  WINDOWED BUILD: Roblox runs in its smallest window (about 800x600, less GPU over RDP). This script pins that window to
@@ -133,7 +133,7 @@ RejoinBackoffSeconds := 5         ; wait before a retry (the same every time)
 RejoinTimeoutSeconds := 600       ; longest one automatic rejoin attempt may take
 
 ; ---- Automatic rejoin ----
-ModifiersWanted := ["ODDBALL", "INJURY PRONE", "CHRONIC INJURIES", "FOG"]   ; boxes to tick (these four are supported)
+ModifiersWanted := ["ODDBALL", "INJURY PRONE", "CHRONIC INJURIES", "FOG"]   ; default boxes to tick
 GamePlaceId     := "13379208636"  ; optional: the number in the AOTR page address (roblox.com/games/NUMBER/...). With it, a
                               ; closed Roblox is started again by itself, and an error pop-up can be closed that way
 ; ---------------------------------------------------------------------
@@ -172,6 +172,7 @@ HealInjuries := (IniRead(IniFile, "opts", "HealInjuries", "1") = "1")   ; end sc
 DuoRaid := (IniRead(IniFile, "opts", "DuoRaid", "0") = "1")      ; duo raids: wait for a 2nd player, host / join, retry only while (0/2) or (1/2)
 DuoHost := (IniRead(IniFile, "opts", "DuoHost", "1") = "1")      ; ON = you host, OFF = you join the topmost lobby
 ColossalRole := (IniRead(IniFile, "opts", "ColossalRole", "Beast") = "Colossal") ? "Colossal" : "Beast"   ; Colossal raid roles (no function yet)
+ColossalAberrant := (IniRead(IniFile, "opts", "ColossalAberrant", "0") = "1") ; OFF = Freedom (S Grade), ON = Aberrant (A Grade)
 DuoClicks := 0
 LastBorder := ""
 LeftBase := 0
@@ -194,7 +195,7 @@ QsGui := ""
 QsRows := []
 MacroActive := IniRead(IniFile, "macros", "Active", "")
 ; Missions and raids. [name, kind, available]. An entry with false says "Coming Soon" in the picker.
-MapList := [["Outskirts", "Normal mission", true], ["Utgard", "Normal mission", true], ["Shiganshina", "Normal mission", true], ["Forest", "Normal mission", true], ["Attack Titan", "Raid", true], ["Female Titan", "Raid", true], ["Colossal Titan", "Raid", false]]
+MapList := [["Outskirts", "Normal mission", true], ["Utgard", "Normal mission", true], ["Shiganshina", "Normal mission", true], ["Forest", "Normal mission", true], ["Attack Titan", "Raid", true], ["Female Titan", "Raid", true], ["Colossal Titan", "Raid", true]]
 CurMap := IniRead(IniFile, "maps", "Active", "Outskirts")
 if !MapAvail(CurMap)
     CurMap := "Outskirts"
@@ -213,11 +214,17 @@ MacroLoop := true
 MacroIdx := 1
 MacroT0 := 0
 MacroHeld := Map()
+MacroMouseHeld := Map()
 Recording := false
 RecIH := 0
 RecEv := []
 RecHeld := Map()
+RecMouseHeld := Map()
 RecT0 := 0
+RecLastEventMs := 0
+RecLastMouseX := 0
+RecLastMouseY := 0
+RecMouseInside := false
 RecStart := 0
 RecName := ""
 MgrGui := 0
@@ -381,6 +388,20 @@ F2::OpenGuide()
 #HotIf BuiltIn
 F8::F8Key()
 #HotIf
+#HotIf Recording
+~LButton::RecMouseButton("Left", true)
+~LButton Up::RecMouseButton("Left", false)
+~RButton::RecMouseButton("Right", true)
+~RButton Up::RecMouseButton("Right", false)
+~MButton::RecMouseButton("Middle", true)
+~MButton Up::RecMouseButton("Middle", false)
+~XButton1::RecMouseButton("X1", true)
+~XButton1 Up::RecMouseButton("X1", false)
+~XButton2::RecMouseButton("X2", true)
+~XButton2 Up::RecMouseButton("X2", false)
+~WheelUp::RecMouseWheel("Up")
+~WheelDown::RecMouseWheel("Down")
+#HotIf
 
 ; ======================= WINDOW LATCH + PROFILE + APP WINDOW =======================
 ; Visible frame of a window (what a screenshot of the window shows): [x, y, width, height], or 0.
@@ -502,7 +523,7 @@ WinScreenName() {
 }
 
 ; ===================== BUILT-IN MACRO PLAYER (replaces TinyTask) =====================
-; Records the keys you press (F10 starts / stops the recording) and plays them back in a loop (F8 starts / stops).
+; Records keyboard and mouse input (F10 starts / stops the recording) and plays it back in a loop (F8 starts / stops).
 ; Several macros can be saved by name (for example "Outskirts", "Female Titan"); the selected one is played.
 ; They are stored in the ini file ([macro_<name>] sections). Don't use F1, F3..F10 inside a macro: the script uses them.
 
@@ -558,14 +579,14 @@ MacroSetActive(name) {
     try IniWrite(name, IniFile, "maps", "Macro_" . CurMap)     ; the macro belongs to the selected mission / raid
 }
 
-; Writes a macro to the ini file: events are "ms:vk:scancode:1(down)/0(up)", cut into pieces of about 5000 characters.
+; Writes macro events to the ini file in chunks of about 5000 characters.
 MacroSave(name, ev, dur, lp) {
     sec := "macro_" . name
     try IniDelete(IniFile, sec)
     chunks := 0
     buf := ""
     for e in ev {
-        piece := e[1] . ":" . e[2] . ":" . e[3] . ":" . e[4]
+        piece := MacroEventEncode(e)
         if (StrLen(buf) + StrLen(piece) + 1 > 5000) {
             chunks += 1
             IniWrite(buf, IniFile, sec, "E" . chunks)
@@ -592,9 +613,9 @@ MacroLoad(name) {
     Loop n {
         buf := IniRead(IniFile, sec, "E" . A_Index, "")
         for item in StrSplit(buf, ",") {
-            p := StrSplit(item, ":")
-            if (p.Length = 4)
-                ev.Push([Integer(p[1]), Integer(p[2]), Integer(p[3]), Integer(p[4])])
+            e := MacroEventDecode(item)
+            if IsObject(e)
+                ev.Push(e)
         }
     }
     if (ev.Length = 0)
@@ -605,6 +626,34 @@ MacroLoad(name) {
         dur := ev[ev.Length][1]
     lp := (IniRead(IniFile, sec, "Loop", "1") = "1")
     return Map("ev", ev, "dur", dur, "loop", lp)
+}
+
+MacroEventEncode(e) {
+    switch e[2] {
+        case "k":
+            return e[1] . ":" . e[2] . ":" . e[3] . ":" . e[4] . ":" . e[5]
+        case "m", "b":
+            return e[1] . ":" . e[2] . ":" . e[3] . ":" . e[4]
+        case "w":
+            return e[1] . ":" . e[2] . ":" . e[3]
+    }
+    return ""
+}
+
+MacroEventDecode(item) {
+    p := StrSplit(item, ":")
+    if (p.Length = 4 && IsInteger(p[1]) && IsInteger(p[2]) && IsInteger(p[3]) && IsInteger(p[4]) && (p[4] = 0 || p[4] = 1))
+        return [Integer(p[1]), "k", Integer(p[2]), Integer(p[3]), Integer(p[4])]
+    if (p.Length = 5 && p[2] = "k" && IsInteger(p[1]) && IsInteger(p[3]) && IsInteger(p[4]) && IsInteger(p[5]) && (p[5] = 0 || p[5] = 1))
+        return [Integer(p[1]), "k", Integer(p[3]), Integer(p[4]), Integer(p[5])]
+    if (p.Length = 4 && p[2] = "m" && IsInteger(p[1]) && IsInteger(p[3]) && IsInteger(p[4]))
+        return [Integer(p[1]), "m", Integer(p[3]), Integer(p[4])]
+    if (p.Length = 4 && p[2] = "b" && IsInteger(p[1]) && IsInteger(p[4]) && (p[4] = 0 || p[4] = 1)
+        && (p[3] = "Left" || p[3] = "Right" || p[3] = "Middle" || p[3] = "X1" || p[3] = "X2"))
+        return [Integer(p[1]), "b", p[3], Integer(p[4])]
+    if (p.Length = 3 && p[2] = "w" && IsInteger(p[1]) && (p[3] = "Up" || p[3] = "Down"))
+        return [Integer(p[1]), "w", p[3]]
+    return ""
 }
 
 ; Makes sure the selected macro is in memory. True when it has events.
@@ -629,7 +678,7 @@ MacroEnsureLoaded() {
 
 ; ---- playing ----
 PlayStart() {
-    global MacroPlaying, MacroIdx, MacroT0, MacroHeld, MacroActive
+    global MacroPlaying, MacroIdx, MacroT0, MacroHeld, MacroMouseHeld, MacroActive
     if MacroPlaying
         return true
     if !MacroEnsureLoaded() {
@@ -640,6 +689,7 @@ PlayStart() {
     }
     EnsureRobloxFocus()
     MacroHeld := Map()
+    MacroMouseHeld := Map()
     MacroIdx := 1
     MacroT0 := NowMs()
     MacroPlaying := true
@@ -648,7 +698,7 @@ PlayStart() {
 }
 
 PlayStop() {
-    global MacroPlaying, MacroHeld
+    global MacroPlaying, MacroHeld, MacroMouseHeld
     if !MacroPlaying
         return
     MacroPlaying := false
@@ -657,6 +707,11 @@ PlayStop() {
         try Send("{vk" . Format("{:X}", v[1]) . "sc" . Format("{:X}", v[2]) . " up}")
     }
     MacroHeld := Map()
+    for button, _ in MacroMouseHeld {
+        options := button . " Up"
+        try Click(options)
+    }
+    MacroMouseHeld := Map()
 }
 
 PlayToggle() {
@@ -673,14 +728,34 @@ F8Key() {
     KeyWait("F8")
 }
 
-SendMacroKey(e) {
-    global MacroHeld
-    k := e[2] * 1024 + e[3]
-    try Send("{vk" . Format("{:X}", e[2]) . "sc" . Format("{:X}", e[3]) . (e[4] ? " down}" : " up}"))
-    if e[4] {
-        MacroHeld[k] := [e[2], e[3]]
-    } else if MacroHeld.Has(k) {
-        MacroHeld.Delete(k)
+SendMacroEvent(e) {
+    global MacroHeld, MacroMouseHeld, WinMode, WX, WY
+    if (e[2] = "k") {
+        k := e[3] * 1024 + e[4]
+        try Send("{vk" . Format("{:X}", e[3]) . "sc" . Format("{:X}", e[4]) . (e[5] ? " down}" : " up}"))
+        if e[5] {
+            MacroHeld[k] := [e[3], e[4]]
+        } else if MacroHeld.Has(k) {
+            MacroHeld.Delete(k)
+        }
+    } else if (e[2] = "m") {
+        x := e[3]
+        y := e[4]
+        if WinMode {
+            x += WX
+            y += WY
+        }
+        MouseMove x, y, 0
+    } else if (e[2] = "b") {
+        button := e[3]
+        options := button . (e[4] ? " Down" : " Up")
+        try Click options
+        if e[4]
+            MacroMouseHeld[button] := true
+        else if MacroMouseHeld.Has(button)
+            MacroMouseHeld.Delete(button)
+    } else if (e[2] = "w") {
+        try Click("Wheel" . e[3])
     }
 }
 
@@ -722,7 +797,7 @@ PlayStep() {
             }
             continue                       ; Roblox is not in front: don't type into another window
         }
-        SendMacroKey(e)
+        SendMacroEvent(e)
     }
     if (MacroIdx > MacroEv.Length) {
         if (now >= MacroDur) {
@@ -752,7 +827,7 @@ RecordToggle() {
 }
 
 RecordBegin(defName := "") {
-    global Recording, RecIH, RecEv, RecHeld, RecT0, RecName, RecStart, MacroActive
+    global Recording, RecIH, RecEv, RecHeld, RecMouseHeld, RecT0, RecLastEventMs, RecLastMouseX, RecLastMouseY, RecMouseInside, RecName, RecStart, MacroActive
     if Recording
         return
     if MacroPlaying
@@ -768,7 +843,11 @@ RecordBegin(defName := "") {
     EnsureRobloxFocus()
     RecEv := []
     RecHeld := Map()
+    RecMouseHeld := Map()
     RecT0 := 0
+    RecLastEventMs := 0
+    MouseGetPos(&RecLastMouseX, &RecLastMouseY)
+    RecMouseInside := MouseInsideRoblox(RecLastMouseX, RecLastMouseY)
     RecIH := InputHook("V")
     RecIH.KeyOpt("{All}", "N")
     RecIH.OnKeyDown := RecDown
@@ -776,45 +855,108 @@ RecordBegin(defName := "") {
     RecIH.Start()
     RecStart := NowMs()
     Recording := true
+    SetTimer(RecMouseTick, 15)
     SetTimer(RecTip, 400)
     RecTip()
 }
 
 RecDown(ih, vk, sc) {
-    global RecEv, RecHeld, RecT0
+    global RecEv, RecHeld, RecT0, RecLastEventMs
     if (vk = 0x79)                         ; F10 = the stop key, not part of the macro
         return
     k := vk * 1024 + sc
     if RecHeld.Has(k)                      ; key repeat while held
         return
     RecHeld[k] := [vk, sc]
-    t := NowMs()
-    if (RecT0 = 0)
-        RecT0 := t
-    RecEv.Push([Round(t - RecT0), vk, sc, 1])
+    RecEv.Push(RecordEventTime("k", vk, sc, 1))
 }
 
 RecUp(ih, vk, sc) {
-    global RecEv, RecHeld, RecT0
+    global RecEv, RecHeld, RecT0, RecLastEventMs
     if (vk = 0x79)
         return
     k := vk * 1024 + sc
     if !RecHeld.Has(k)
         return
     RecHeld.Delete(k)
-    RecEv.Push([Round(NowMs() - RecT0), vk, sc, 0])
+    RecEv.Push(RecordEventTime("k", vk, sc, 0))
+}
+
+RecordEventTime(kind, value, value2 := "", value3 := "") {
+    global RecT0, RecLastEventMs
+    t := NowMs()
+    if (RecT0 = 0)
+        RecT0 := t
+    ms := Max(RecLastEventMs, Round(t - RecT0))
+    RecLastEventMs := ms
+    if (kind = "k")
+        return [ms, kind, value, value2, value3]
+    if (kind = "m" || kind = "b")
+        return [ms, kind, value, value2]
+    return [ms, kind, value]
+}
+
+MouseInsideRoblox(x, y) {
+    global WinMode, WX, WY, WW, WH
+    if !WinActive("ahk_exe " . RobloxExe())
+        return false
+    if WinMode
+        return (WW > 0 && x >= WX && x < WX + WW && y >= WY && y < WY + WH)
+    return true
+}
+
+RecMouseTick() {
+    global Recording
+    if !Recording
+        return
+    MouseGetPos(&x, &y)
+    RecordMousePosition(x, y)
+}
+
+RecordMousePosition(x, y) {
+    global RecLastMouseX, RecLastMouseY, RecMouseInside, RecEv, WinMode, WX, WY
+    inside := MouseInsideRoblox(x, y)
+    if (inside && (x != RecLastMouseX || y != RecLastMouseY))
+        RecEv.Push(RecordEventTime("m", x - (WinMode ? WX : 0), y - (WinMode ? WY : 0)))
+    RecLastMouseX := x
+    RecLastMouseY := y
+    RecMouseInside := inside
+    return inside
+}
+
+RecMouseButton(button, down) {
+    global RecMouseHeld, RecEv
+    MouseGetPos(&x, &y)
+    inside := RecordMousePosition(x, y)
+    if down {
+        if !inside
+            return
+        RecMouseHeld[button] := true
+        RecEv.Push(RecordEventTime("b", button, 1))
+    } else if RecMouseHeld.Has(button) {
+        RecMouseHeld.Delete(button)
+        RecEv.Push(RecordEventTime("b", button, 0))
+    }
+}
+
+RecMouseWheel(direction) {
+    global RecEv
+    MouseGetPos(&x, &y)
+    if RecordMousePosition(x, y)
+        RecEv.Push(RecordEventTime("w", direction))
 }
 
 RecTip() {
     global RecEv, RecName, RecStart
-    ToolTip(Chr(9679) . " REC '" . RecName . "'   " . RecEv.Length . " key events   " . Round((NowMs() - RecStart) / 1000) . " s   (F10 = stop)", TipX(), TipY(10))
+    ToolTip(Chr(9679) . " REC '" . RecName . "'   " . RecEv.Length . " events   " . Round((NowMs() - RecStart) / 1000) . " s   (F10 = stop)", TipX(), TipY(10))
 }
 
 RecordStop() {
-    global Recording, RecIH, RecEv, RecHeld, RecT0, RecName, MacroActive, MacroLoaded
+    global Recording, RecIH, RecEv, RecHeld, RecMouseHeld, RecT0, RecName, MacroActive, MacroLoaded
     if !Recording
         return
     Recording := false
+    SetTimer(RecMouseTick, 0)
     SetTimer(RecTip, 0)
     try RecIH.Stop()
     endT := (RecT0 = 0) ? 0 : Round(NowMs() - RecT0)
@@ -826,7 +968,10 @@ RecordStop() {
     last := RecEv[RecEv.Length][1]
     dur := Max(last, Min(endT, last + 2000))
     for k, v in RecHeld
-        RecEv.Push([dur, v[1], v[2], 0])
+        RecEv.Push([dur, "k", v[1], v[2], 0])
+    for button, _ in RecMouseHeld
+        RecEv.Push([dur, "b", button, 0])
+    RecMouseHeld := Map()
     lp := true
     old := MacroLoad(RecName)
     if IsObject(old)
@@ -843,8 +988,8 @@ RecordStop() {
         MacroSaveNames(names)
     }
     MacroSetActive(RecName)
-    RejoinLog("macro '" . RecName . "' recorded: " . RecEv.Length . " key events, " . Round(dur / 1000, 1) . " s")
-    ToolTip("Saved macro '" . RecName . "' (" . RecEv.Length . " key events, " . Round(dur / 1000, 1) . " s). It is the selected one now.", TipX(), TipY(10))
+    RejoinLog("macro '" . RecName . "' recorded: " . RecEv.Length . " events, " . Round(dur / 1000, 1) . " s")
+    ToolTip("Saved macro '" . RecName . "' (" . RecEv.Length . " events, " . Round(dur / 1000, 1) . " s). It is the selected one now.", TipX(), TipY(10))
     SetTimer(() => ToolTip(), -5000)
 }
 
@@ -886,8 +1031,8 @@ MgrExport() {
         f .= ".aotrmacro"
     ev := ""
     for e in m["ev"]
-        ev .= (ev = "" ? "" : ",") e[1] ":" e[2] ":" e[3] ":" e[4]
-    txt := "AOTRMACRO1`n" "name=" n "`n" "dur=" m["dur"] "`n" "loop=" (m["loop"] ? 1 : 0) "`n" "ev=" ev "`n"
+        ev .= (ev = "" ? "" : ",") . MacroEventEncode(e)
+    txt := "AOTRMACRO2`n" "name=" n "`n" "dur=" m["dur"] "`n" "loop=" (m["loop"] ? 1 : 0) "`n" "ev=" ev "`n"
     try FileDelete(f)
     try FileAppend(txt, f, "UTF-8")
     ToolTip("Exported '" n "' to " f, TipX(), TipY(10))
@@ -908,7 +1053,7 @@ MgrImport() {
     evs := ""
     ok := false
     for ln in StrSplit(txt, "`n", "`r") {
-        if (ln = "AOTRMACRO1")
+        if (ln = "AOTRMACRO1" || ln = "AOTRMACRO2")
             ok := true
         else if (SubStr(ln, 1, 5) = "name=")
             name := SubStr(ln, 6)
@@ -922,12 +1067,12 @@ MgrImport() {
     ev := []
     if ok {
         for item in StrSplit(evs, ",") {
-            q := StrSplit(item, ":")
-            if (q.Length != 4 || !IsInteger(q[1]) || !IsInteger(q[2]) || !IsInteger(q[3]) || !IsInteger(q[4])) {
+            e := MacroEventDecode(item)
+            if !IsObject(e) {
                 ev := []
                 break
             }
-            ev.Push([Integer(q[1]), Integer(q[2]), Integer(q[3]), Integer(q[4])])
+            ev.Push(e)
         }
     }
     if (!ok || ev.Length = 0) {
@@ -943,7 +1088,7 @@ MgrImport() {
     MacroSaveNames(names)
     MacroSetActive(nn)
     MgrRefresh(nn)
-    ToolTip("Imported '" nn "' (" ev.Length " key events). It is the selected macro now.", TipX(), TipY(10))
+    ToolTip("Imported '" nn "' (" ev.Length " events). It is the selected macro now.", TipX(), TipY(10))
     SetTimer(() => ToolTip(), -4000)
 }
 
@@ -1191,7 +1336,7 @@ WELCOME - READ THIS FIRST
 
 WHAT THIS APP DOES
 It plays Attack on Titan Revolution (AOTR) for you:
- - It presses the keys you recorded during a mission.
+ - It replays the keyboard and mouse actions you recorded during a mission.
  - When the mission ends it clicks RETRY and starts again.
  - If you get disconnected or the game crashes, it joins back by itself.
  - It sends a report to your Discord (optional).
@@ -1201,7 +1346,7 @@ QUICK START - DO THESE IN ORDER
 2. Windows display scale must be 100 percent (Settings > System > Display > Scale).
 3. Open Roblox and join AOTR. Make the Roblox window as SMALL as it can go. This app wraps around the window.
 4. Press F9. This is the Setup check. Fix every line that says it is wrong.
-5. Go into a mission. Press F10, type a name like Outskirts, play one round of the mission with your keys, then press F10 again. (Page 3 explains this.)
+5. Go into a mission. Press F10, play one round with your keyboard and mouse, then press F10 again. (Page 3 explains this.)
 6. Turn ON the switch 'Use built-in macro'.
 7. Leave 'Auto retry and start' ON.
 8. Press F8 in a mission to test your macro. Press F8 again to stop it.
@@ -1225,7 +1370,7 @@ DO NOT:
  - Do not move the window while it runs. The app puts it back to its pinned spot.
 
 IF YOU WANT ROBLOX IN A DIFFERENT SPOT
-Move it, then open Settings and press 'Pin window here'. Your recorded macro still works because it only uses keys.
+Move it, then open Settings and press 'Pin window here'. Mouse positions are recorded relative to the Roblox window.
 
 YOUR PC
  - Run as administrator (see page 1).
@@ -1239,14 +1384,14 @@ Press F9 any time. The Setup check lists every problem in plain words.
 (
 3. RECORDING YOUR MACRO
 
-A macro is the list of keys you press during ONE mission. The app repeats it again and again until the mission ends. It records KEYBOARD ONLY (no mouse).
+A macro records the keys and mouse actions you use during ONE mission. The app repeats them until the mission ends, then stops.
 
 HOW TO RECORD
 1. Join a mission and wait until you can move.
 2. Press F10 (or click Record).
 3. It starts recording at once (no countdown). It saves as a NEW macro (Outskirts, Outskirts 2 ...) and never replaces one.
 4. Want it under another name? Record, then use Rename in Manage.
-5. Play normally with your keys: move, use skills, whatever you want repeated.
+5. Play normally with your keyboard and mouse: move, aim, click, use skills, whatever you want repeated.
 6. Press F10 again to stop. A message says the macro was saved.
 
 TIPS
@@ -1254,13 +1399,14 @@ TIPS
  - Do not use the keys F1 to F10. The app uses them.
  - Do not press F10 by accident while recording. It stops the recording.
  - Not happy with it? Press F10 and record again: it is added as a new macro. To replace one, use Manage > Re-record selected.
- - Nothing is recorded if you press no keys.
+ - Mouse movement and clicks are recorded only while the Roblox window is active. In windowed mode, mouse positions follow the pinned Roblox window.
+ - Nothing is recorded if you make no keyboard or mouse inputs.
 
 PLAYING IT
  - F8 starts and stops the macro.
  - The 'Use built-in macro' switch must be ON, or F8 does nothing from this app.
- - When the mission ends the app stops the macro, clicks RETRY and starts it again.
- - The macro only types into Roblox. If Roblox is not the front window it will not type into other programs.
+ - F8 starts and stops both keyboard and mouse playback. Raid chests and mission end screens stop playback; auto-retry controls whether the app also clicks RETRY and starts it again.
+ - Playback is sent only while Roblox is the front window; recorded mouse coordinates follow the Roblox window in windowed mode.
 )"
     p4 := "
 (
@@ -1285,19 +1431,19 @@ Click 'Manage' (or the macro name). You can:
 MISSIONS AND RAIDS
 Each mission or raid has its own macro. Click 'Change' in the MISSION / RAID box to pick one. The macro you pick or record afterwards is saved for THAT mission. Switching the mission switches to its macro.
 Missions: Outskirts, Utgard, Shiganshina, Forest. Raids: Attack Titan, Female Titan, Colossal Titan. After a disconnect the rejoin goes to the one you picked.
-In a RAID the app also does these by itself: it skips the cutscenes (SKIP [E]) and at the end it opens the left chest first, then the KEY chest, then presses FINISH. The key chest is only opened when the switch 'Open key chest' is ON and you still have keys.
+For Colossal Titan, click the S GRADE / A GRADE control in the mission card. Rejoin verifies Freedom (S Grade) or Aberrant (A Grade) before pressing CREATE.
+In a RAID the macro stops when the CHESTS screen appears. With AUTO RETRY AND START ON, the app also skips cutscenes (SKIP [E]) and opens the left chest, then the KEY chest, then presses FINISH. The key chest is only opened when the switch 'Open key chest' is ON and you still have keys.
 )"
     p5 := "
 (
 5. AUTO RETRY, REJOIN AND STUCK MISSIONS
 
-AUTO RETRY AND START (switch)
-When the MISSION COMPLETED or MISSION FAILED screen appears the app:
- 1. stops your macro,
- 2. clicks RETRY,
- 3. waits for the loading screens,
- 4. starts your macro again when the mission begins,
- 5. sends the report to Discord.
+MISSION END AND AUTO RETRY
+The macro always stops when the MISSION COMPLETED or MISSION FAILED screen appears. With AUTO RETRY AND START ON, the app also:
+ 1. clicks RETRY,
+ 2. waits for the loading screens,
+ 3. starts your macro again when the mission begins,
+The mission report is sent whether this switch is on or off.
 
 IF YOU GET DISCONNECTED
 When an error box appears (Disconnected, Connection Failed) the app ALWAYS clicks the LEFT button, Leave. It never clicks Reconnect. Then it goes: Roblox home > search 'aotr' > the Attack on Titan Revolution result > PLAY > menu > lobby > Outskirts > CREATE > modifiers > START.
@@ -1401,7 +1547,7 @@ SWITCHES
  - Join VIP server: OFF = normal PLAY. ON = join your private server.
  - Paused: stops the macro and the watchers until you turn it off.
  - Windowed mode: keep it ON. It means the small Roblox window.
- - Use built-in macro: use the recorded keys of this app (no TinyTask).
+ - Use built-in macro: use the recorded keyboard and mouse actions of this app (no TinyTask).
 
 MACRO BOX
  - Arrows / name: choose the macro.
@@ -1562,6 +1708,29 @@ SetColossalRole(r) {
     ColossalRole := r
     try IniWrite(r, IniFile, "opts", "ColossalRole")
     RejoinLog("colossal raid role: " r " (no function yet)")
+}
+
+ToggleColossalDifficulty() {
+    global ColossalAberrant, IniFile
+    value := !ColossalAberrant
+    IniWrite(value ? "1" : "0", IniFile, "opts", "ColossalAberrant")
+    ColossalAberrant := value
+    UpdateColossalDifficultyControl()
+    RejoinLog("Colossal raid difficulty: " (value ? "Aberrant (A Grade)" : "Freedom (S Grade)"))
+}
+
+UpdateColossalDifficultyControl() {
+    global AppCtl, CurMap, ColossalAberrant
+    if (!IsObject(AppCtl) || !AppCtl.Has("colossal_grade"))
+        return
+    colossal := (CurMap = "Colossal Titan")
+    AppCtl["map_name"].Move(14, 34, colossal ? 108 : 176, 46)
+    AppCtl["colossal_diff_label"].Visible := colossal
+    btn := AppCtl["colossal_grade"]
+    btn.Visible := colossal
+    btn.Text := ColossalAberrant ? "A GRADE" : "S GRADE"
+    btn.Redraw()
+    HelpAdd(btn, "Colossal Titan only: " (ColossalAberrant ? "Aberrant (A Grade)" : "Freedom (S Grade)") ". Click to switch.")
 }
 
 ; A SOLO raid (Duo switch OFF): the TAB check still runs after the first skip, to catch a 2nd player who joined by mistake.
@@ -2101,6 +2270,7 @@ BackPill() {
 
 ; Raid list: CREATE is the right-most gold button. With only BACK on screen it is not there (yet).
 RaidCreate(st) {
+    global CurMap, WX, WY
     runs := WithSnap(PillRuns)
     n := IsObject(runs) ? runs.Length : 0
     if (n < 2) {
@@ -2110,11 +2280,85 @@ RaidCreate(st) {
             SelectMapRow()                 ; click the raid again: the buttons may only show after a click
         return
     }
+    if (CurMap = "Colossal Titan" && !EnsureColossalDifficulty(st))
+        return
     r := runs[n]
     ClickAt(WX + (r[1] + r[2]) // 2, WY + 481)
     st["raidCreated"] := A_TickCount
     st["rl"] := 0
     RejoinLog("raid: pressed the right-most button (CREATE)")
+}
+
+; Reads the coloured difficulty text on the selected Colossal raid details panel. Call inside WithSnap.
+ColossalDifficultyShown() {
+    global WX, WY
+    blue := 0
+    red := 0
+    y := 296
+    while (y <= 324) {
+        x := 213
+        while (x <= 434) {
+            c := Px(WX + x, WY + y)
+            r := (c >> 16) & 0xFF
+            g := (c >> 8) & 0xFF
+            b := c & 0xFF
+            if (b > 125 && g > 105 && b - r > 30)
+                blue += 1
+            if (r > 125 && r - g > 65 && r - b > 65)
+                red += 1
+            x += 1
+        }
+        y += 1
+    }
+    if (blue >= 40 && blue > red * 3)
+        return "Freedom"
+    if (red >= 40 && red > blue * 3)
+        return "Aberrant"
+    return ""
+}
+
+; Never create the Colossal raid until the requested grade is visible on the selection screen.
+EnsureColossalDifficulty(st) {
+    global ColossalAberrant, WX, WY
+    wanted := ColossalAberrant ? "Aberrant" : "Freedom"
+    shown := WithSnap(ColossalDifficultyShown)
+    if (shown = wanted) {
+        if !st["difficultyConfirmed"] {
+            RejoinLog("Colossal difficulty confirmed: " . wanted . (wanted = "Aberrant" ? " (A Grade)" : " (S Grade)"))
+            st["difficultyConfirmed"] := true
+        }
+        return true
+    }
+    if (shown = "") {
+        if !st["difficultyWarned"] {
+            RejoinLog("Colossal difficulty is unreadable; not pressing CREATE")
+            st["difficultyWarned"] := true
+        }
+        return false
+    }
+    if (st["difficultyTries"] >= 2) {
+        if !st["difficultyWarned"] {
+            RejoinLog("Colossal difficulty did not change to " wanted "; not pressing CREATE")
+            st["difficultyWarned"] := true
+        }
+        return false
+    }
+    st["difficultyWarned"] := false
+    ; The left arrow cycles Freedom -> Aberrant; the right arrow returns Aberrant -> Freedom.
+    ClickAt(WX + (shown = "Freedom" ? 196 : 453), WY + 310)
+    st["difficultyTries"] += 1
+    Sleep 350
+    shown := WithSnap(ColossalDifficultyShown)
+    if (shown = wanted) {
+        RejoinLog("Colossal difficulty confirmed: " . wanted . (wanted = "Aberrant" ? " (A Grade)" : " (S Grade)"))
+        st["difficultyConfirmed"] := true
+        return true
+    }
+    if !st["difficultyWarned"] {
+        RejoinLog("Colossal difficulty change not confirmed yet (shown: " (shown = "" ? "unknown" : shown) ")")
+        st["difficultyWarned"] := true
+    }
+    return false
 }
 
 ; ---- small screen grabs (about 1 ms): used by the cutscene skipper and the chest handler ----
@@ -2908,7 +3152,7 @@ ChestTick() {
     static busy := false                   ; (PlayStep calls this too: never two at once)
     static seenN := 0                      ; how many looks in a row showed the chests (2 looks since the last raid = sure, then the macro is stopped; a look without chests does NOT reset it, the chests flicker while they open)
     static stopped := false
-    if (busy || !WinMode || WW <= 0 || ScriptPaused || busyReconnect || !AutoStartEnd || !IsRaidMap(CurMap))
+    if (busy || !WinMode || WW <= 0 || ScriptPaused || busyReconnect || !IsRaidMap(CurMap))
         return
     busy := true
     try ChestTickBody(&seenN, &stopped, &lastFinish)
@@ -2916,7 +3160,7 @@ ChestTick() {
 }
 
 ChestTickBody(&seenN, &stopped, &lastFinish) {
-    global WinMode, WW, WX, WY, CurMap, KeyChest
+    global WinMode, WW, WX, WY, CurMap, KeyChest, AutoStartEnd, BuiltIn
     global ChestLastSeen, ChestLeftN, ChestRightN, ChestClickT
     seen := false
     leftOn := false
@@ -2949,16 +3193,18 @@ ChestTickBody(&seenN, &stopped, &lastFinish) {
     }
     ChestLastSeen := now
     seenN += 1
-    if (seenN >= 1 && !stopped) {          ; the round is over: the macro's keys are useless now, stop it before anything else
+    if (seenN >= 1 && !stopped) {          ; the round is over: stop playback as soon as the chest screen appears
         stopped := true
         try {
             if MacroPlaying
                 PlayStop()
-            else
+            else if !BuiltIn
                 StopMainForRetry()         ; TinyTask: F8 if it is running
         }
         RejoinLog("chests: macro stopped")
     }
+    if !AutoStartEnd
+        return
     if (now - ChestClickT < 800)
         return
     if (leftOn && ChestLeftN < 4) {
@@ -3005,6 +3251,7 @@ MapSelect(name) {
     CurMap := name
     try IniWrite(name, IniFile, "maps", "Active")
     ModLoadFor(name)                       ; each mission / raid keeps its own modifiers
+    UpdateColossalDifficultyControl()
     try LayoutLeft()
     m := MapMacroGet(name)
     if (m != "") {
@@ -3116,7 +3363,7 @@ BuildApp() {
     AddToggle(g, "play", "Join VIP server", "Joins your private server  |  Ctrl+Shift+F7", 334, () => UseVip, SetUseVip, 42, "Normal PLAY (public)", "Not your VIP server  |  Ctrl+Shift+F7")
     AddToggle(g, "pause", "Paused", "Stops everything  |  F3", 380, () => ScriptPaused, SetPaused, 42, "Running", "Press to pause everything  |  F3")
     AddToggle(g, "win", "Windowed mode", "Keep ON (small Roblox window)  |  no key", 426, () => WinMode, SetWinMode, 42, "Fullscreen mode (old)", "Turn ON for the small Roblox window")
-    AddToggle(g, "built", "Use built-in macro", "Your recorded keys  |  F8 start / stop", 472, () => BuiltIn, SetBuiltIn, 42)
+    AddToggle(g, "built", "Use built-in macro", "Your recorded keys + mouse  |  F8 start / stop", 472, () => BuiltIn, SetBuiltIn, 42)
     AddToggle(g, "loop", "Loop macro: continuous", "Repeats until the round ends", 518, () => MacroLoopOn(), SetMacroLoop, 42, "Loop macro: fires once", "Plays one time per round")
     AppCtl["macro_lbl"] := PanelLabel(g, "MACRO FOR THIS MISSION", 18, 566)
     AddCard(g, 14, 586, 262, 38)
@@ -3139,6 +3386,13 @@ BuildApp() {
     mn.OnEvent("Click", (*) => MapPicker())
     AppCtl["map_name"] := mn
     AddBtn(L, "Change", 196, 34, 80, 46, () => MapPicker())
+    dl := L.AddText("x124 y36 w68 h14 Center Background1A1D27 cA9B0C2", "DIFFICULTY")
+    dl.SetFont("s7 Bold cA9B0C2", "Segoe UI")
+    AppCtl["colossal_diff_label"] := dl
+    db := AddBtn(L, "S GRADE", 124, 52, 68, 24, () => ToggleColossalDifficulty())
+    db.SetFont("s8 Norm cE8EAF0", "Segoe UI Semibold")
+    AppCtl["colossal_grade"] := db
+    UpdateColossalDifficultyControl()
     AddToggle(L, "key", "Open key chest", "Raids only: chest 2, if you have keys", 90, () => KeyChest, SetKeyChest, 44, "Skip key chest", "Chest 2 is not opened")
     AddToggle(L, "duo", "Duo raid", "Waits for a 2nd player. Same macro for both", 142, () => DuoRaid, SetDuo, 44, "Solo raid", "Turn ON to wait for a 2nd player")
     AddToggle(L, "host", "Duo: you are the Host", "You create the raid and press START", 194, () => DuoHost, SetDuoHost, 44, "Duo: you are the Joiner", "You join the topmost lobby")
@@ -3158,7 +3412,7 @@ BuildApp() {
     t := NewPanel()
     TopGui := t
     AddCard(t, 0, 0, 801, 38, "1A1D27")
-    b := t.AddText("x16 y0 w240 h36 +0x200 Background1A1D27 cE9B44C", "THY HOZ's AOTR MACRO")
+    b := t.AddText("x16 y0 w240 h36 +0x200 Background1A1D27 cE9B44C", "PEPE STOLEN AOTR MACRO")
     b.SetFont("s11 Norm cE9B44C", "Segoe UI Semibold")
     t.AddText("x1 y36 w799 h2 Background6B5420")                  ; thin gold line under the title bar
     i := t.AddText("x262 y0 w172 h36 +0x200 Background1A1D27 cA3ABBE", "")
@@ -3219,7 +3473,7 @@ QuickStart() {
         ["Windows scale is 100%", "ok", ""],
         ["Roblox is open in its small window", "ok", ""],
         ["Pick your mission or raid", "ok", "Change"],
-        ["Record your keys (one round)", "ok", "Record"],
+        ["Record keyboard + mouse (one round)", "ok", "Record"],
         ["Turn on 'Use built-in macro'", "ok", "Turn on"],
         ["Press Play in the mission", "ok", "Play"]]
     y0 := 76
@@ -3311,7 +3565,7 @@ QsState() {
         if IsObject(m)
             n := m["ev"].Length
     }
-    out.Push([n > 0, n > 0 ? "Macro '" MacroActive "' has " n " key events." : "Press F10 (or Record), play ONE round with your keys, press F10 again."])
+    out.Push([n > 0, n > 0 ? "Macro '" MacroActive "' has " n " input events." : "Press F10 (or Record), play ONE round with your keys and mouse, press F10 again."])
     out.Push([BuiltIn ? true : false, BuiltIn ? "It is ON." : "It is OFF: press Turn on."])
     out.Push([MacroPlaying ? true : false, MacroPlaying ? "Your macro is playing now." : "Go into the mission and press F8 (or Play). From then on it retries by itself."])
     return out
@@ -3696,7 +3950,7 @@ HelpAdd(ctrl, label) {
         "Join VIP server", "ON: rejoin through your private server code. OFF: normal PLAY.",
         "Paused", "Stops everything until you turn it off again.",
         "Windowed mode", "Keep ON. The macro works with the small Roblox window.",
-        "Use built-in macro", "ON: plays your recorded keys. OFF: it presses F8 for TinyTask.",
+        "Use built-in macro", "ON: plays your recorded keyboard and mouse actions. OFF: it presses F8 for TinyTask.",
         "Loop macro: continuous", "ON: the macro repeats until the round ends. OFF: it plays once per round. Saved for the selected macro.",
         "Loop macro: fires once", "ON: the macro repeats until the round ends. OFF: it plays once per round. Saved for the selected macro.",
         "Open key chest", "Raids only: opens chest 2 when you still have keys.",
@@ -4000,7 +4254,7 @@ SaveAppSettings() {
 }
 
 Watch() {
-    global fired, goneSince, lastRoundTick, AutoStartEnd, lastRetryClick, startWaiting, runStart, busyReconnect, DuoClicks
+    global fired, goneSince, lastRoundTick, AutoStartEnd, lastRetryClick, startWaiting, runStart, busyReconnect, DuoClicks, MacroPlaying, BuiltIn
     static lastSk := 0
     if (busyReconnect || ScriptPaused)
         return
@@ -4023,6 +4277,10 @@ Watch() {
                     return
             }
             fired := true
+            if MacroPlaying
+                PlayStop()                  ; mission end stops the built-in macro even when auto-retry is off
+            else if !BuiltIn
+                StopMainForRetry()          ; TinyTask also stops at the end screen when auto-retry is off
             roundMs := (runStart > 0) ? seenT - runStart : 0   ; length of the run that just ended
             runStart := 0
             snap := 0
@@ -4210,7 +4468,7 @@ SetupCheck() {
     try tt := TTState("main")
     if BuiltIn {
         ok := MacroEnsureLoaded()
-        Chk(L, ok ? 1 : 0, ok ? "Built-in macro '" MacroActive "': " MacroEv.Length " key events, " Round(MacroDur / 1000, 1) " s, " (MacroLoop ? "loops" : "plays once") : "Built-in player is ON but no macro is recorded (press Record, or F10 in the game)")
+        Chk(L, ok ? 1 : 0, ok ? "Built-in macro '" MacroActive "': " MacroEv.Length " input events, " Round(MacroDur / 1000, 1) " s, " (MacroLoop ? "loops" : "plays once") : "Built-in player is ON but no macro is recorded (press Record, or F10 in the game)")
     } else if (tt = -1)
         Chk(L, 0, "TinyTask window with '" MainMacroName "' in its title NOT found: open your macro in TinyTask (keep the window visible) or fix MainMacroName")
     else
@@ -6169,7 +6427,7 @@ AutoRejoinOnce() {
     global RejoinTimeoutSeconds, HomeTileX, HomeTileY, runStart, GamePlaceId, ForceLink
     RejoinLog("Automatic rejoin started")
     StopMainHard()                         ; the main macro must be OFF: it would click on its own
-    st := Map("typed", 0, "typeTries", 0, "dlg", 0, "vip", 0, "rounds", 0, "starts", 0, "modFail", 0, "enter", false, "mods", (ModSkip || (ModifiersWanted.Length = 0 && !ModExact)), "iconMiss", 0, "noCreate", 0, "raidCreated", 0, "rl", 0)
+    st := Map("typed", 0, "typeTries", 0, "dlg", 0, "vip", 0, "rounds", 0, "starts", 0, "modFail", 0, "enter", false, "mods", (ModSkip || (ModifiersWanted.Length = 0 && !ModExact)), "iconMiss", 0, "noCreate", 0, "raidCreated", 0, "difficultyTries", 0, "difficultyWarned", false, "difficultyConfirmed", false, "rl", 0)
     RejoinLog("target: " CurMap)
     startT := A_TickCount
     lastScr := ""
@@ -6861,7 +7119,7 @@ HandleVip(st) {
                 Send "^a"
                 Sleep 120
                 Send "^v"
-                Sleep 350
+                Sleep 600
             }
             try A_Clipboard := saved
         }
@@ -6942,7 +7200,7 @@ FinishRejoin() {
 }
 
 ; ---- the MODIFIERS list --------------------------------------------------------------------
-; The list is LONGER than the four boxes we need (it goes on past FOG: GLASS CANNON, TIME TRIAL, FATIGUE ...), so it
+; The list is longer than the default selection (it continues past FOG through the bottom entries), so it
 ; is never scrolled to the end. Each wanted box is found by its label (a small picture of the text in
 ; rejoin_assets), the list is scrolled one step at a time until that label is fully in view, and the box is
 ; clicked only while it is NOT ticked (checked again after every click).
@@ -6983,7 +7241,7 @@ HandleModifiers() {
             return true
         h1 := WithSnap(ListHash)
         ScrollList(dir, deadWheel >= 2)
-        Sleep 300
+        Sleep 600
         h2 := WithSnap(ListHash)
         if (h1 != "" && h1 = h2) {          ; nothing moved: end of the list, or the wheel isn't working
             stall += 1
@@ -7253,14 +7511,16 @@ TitleOkWin() {
     return (l > 0 && r > 0)
 }
 
-; ---- modifier list, windowed. Rows are fixed (12, pitch 34.5 px); the scroll handle tells how far the list moved.
+; ---- modifier list, windowed. Rows have a fixed 34.5 px pitch; the scroll handle tells how far the list moved.
 HandleModifiersWin() {
     global ModifiersWanted, ModExact
+    names := ModList()
+    rowCount := names.Length
     want := Map()
     for name in ModifiersWanted
         want[name] := true
     todo := Map()
-    for i, name in ModList() {
+    for i, name in names {
         if (want.Has(name) || ModExact)
             todo[i] := name
     }
@@ -7271,29 +7531,36 @@ HandleModifiersWin() {
         Send "{WheelUp}"
         Sleep 60
     }
-    Sleep 350
+    Sleep 600
     lastThumb := -999
+    lastThumbHeight := 60
     same := 0
     first := true
     Loop 30 {
         res := WithSnap(ModScanWin)
         thumb := 309
+        thumbHeight := 60
         tops := []
         if IsObject(res) {
-            if (res[1] > 0)
+            if (res[1] > 0) {
                 thumb := res[1]
-            else if !first
+                thumbHeight := (res[3] > 0 ? res[3] : lastThumbHeight)
+            } else if !first {
                 thumb := lastThumb
+                thumbHeight := lastThumbHeight
+            }
             tops := res[2]
         }
         first := false
-        off := (thumb - 309) * 251.5 / 97
+        maxOffset := 251.5 + (rowCount - 12) * 34.5
+        thumbTravel := 466 - 309 - thumbHeight
+        off := (thumb - 309) * maxOffset / thumbTravel
         for t in tops {
             c := t + 10
             if (c < 316 || c > 456)
                 continue
             r := Round((c + off - 323) / 34.5) + 1
-            if (r < 1 || r > 12 || !todo.Has(r) || done.Has(r))
+            if (r < 1 || r > rowCount || !todo.Has(r) || done.Has(r))
                 continue
             if (TickAtWin(c, want.Has(todo[r])) = 1) {
                 done[r] := true
@@ -7308,32 +7575,35 @@ HandleModifiersWin() {
         if (Abs(thumb - lastThumb) < 2) {
             same += 1
             if (same >= 2) {
-                if (thumb >= 400) {
+                if (thumb >= 466 - thumbHeight - 2) {
                     RejoinLog("modifiers: reached the end of the list but not every box was found")
                     return false
                 }
                 DragMouse(WX + 560, WY + thumb + 29, WX + 560, WY + thumb + 54)
                 same := 0
-                Sleep 300
+                Sleep 500
                 lastThumb := thumb
+                lastThumbHeight := thumbHeight
                 continue
             }
         } else {
             same := 0
         }
         lastThumb := thumb
+        lastThumbHeight := thumbHeight
         MouseMove WX + 330, WY + 385, 0
         Sleep 60
         Send "{WheelDown}"
-        Sleep 350
+        Sleep 600
     }
     RejoinLog("modifiers: gave up, not every box could be found and set")
     return false
 }
 
-; Returns [thumbTop, [line tops...]] (call inside WithSnap).
+; Returns [thumbTop, [line tops...], thumb height] (call inside WithSnap).
 ModScanWin() {
     thumb := 0
+    thumbHeight := 0
     start := 0
     y := 300
     while (y <= 470) {
@@ -7343,14 +7613,17 @@ ModScanWin() {
         } else if start {
             if (y - start >= 40) {
                 thumb := start
+                thumbHeight := y - start
                 break
             }
             start := 0
         }
         y += 1
     }
-    if (!thumb && start && 471 - start >= 40)
+    if (!thumb && start && 471 - start >= 40) {
         thumb := start
+        thumbHeight := 471 - start
+    }
     tops := []
     st := 0
     y := 300
@@ -7372,7 +7645,7 @@ ModScanWin() {
         }
         y += 1
     }
-    return [thumb, tops]
+    return [thumb, tops, thumbHeight]
 }
 
 TickScoreWin(cy) {
@@ -7400,15 +7673,15 @@ TickAtWin(cy, wantTick := true) {
         if (t != "" && ((t >= 35) = wantTick))
             return 1
         ClickAt(WX + 253, WY + cy)
-        Sleep 450
+        Sleep 650
     }
     t := WithSnap(() => TickScoreWin(cy))
     return (t != "" && ((t >= 35) = wantTick)) ? 1 : -1
 }
 
-; All 12 modifiers in the order they appear in the list.
+; All modifiers in the order they appear in the list.
 ModList() {
-    return ["NO PERKS", "NO SKILLS", "NO MEMORIES", "NIGHTMARE", "ODDBALL", "INJURY PRONE", "CHRONIC INJURIES", "FOG", "GLASS CANNON", "TIME TRIAL", "FATIGUE", "EVOLUTION"]
+    return ["NO PERKS", "NO SKILLS", "NO MEMORIES", "NIGHTMARE", "ODDBALL", "INJURY PRONE", "CHRONIC INJURIES", "FOG", "GLASS CANNON", "TIME TRIAL", "FATIGUE", "EVOLUTION", "BORING", "SIMPLE", "PRIMITIVE"]
 }
 
 ; 1 = the box is now as wanted (ticked if wantTick, unticked if not), -1 = couldn't set it.
@@ -7419,7 +7692,7 @@ TickAt(cy, wantTick := true) {
         if (ticked != "" && ((ticked >= 60) = wantTick))
             return 1
         ClickAt(624, cy)
-        Sleep 450
+        Sleep 650
     }
     ticked := WithSnap(() => TickScore(cy))
     return (ticked != "" && ((ticked >= 60) = wantTick)) ? 1 : -1
@@ -7428,7 +7701,7 @@ TickAt(cy, wantTick := true) {
 ; ---- reading the modifier list WITHOUT pictures ------------------------------------------------------------
 ; Roblox draws the names slightly differently from one update to the next, so exact pictures stop matching.
 ; Instead: find the lines of big gold text in the list, measure how much text sits in each part of the line
-; (a coarse "shape"), and compare it with the stored shape of each of the 12 names. Slight shifts and different
+; (a coarse "shape"), and compare it with the stored shape of each modifier name. Slight shifts and different
 ; anti-aliasing don't matter. Returns [[name, centreY of its tick box], ...] for the lines that are fully in view.
 ModMask(c) {
     r := (c >> 16) & 0xFF
@@ -7522,7 +7795,7 @@ ModFeat(top) {
     return f
 }
 
-; The stored shapes of the 12 names (made from the real list).
+; The stored shapes of the modifier names (made from the real list).
 ModRefs() {
     static refs := Map(
         "NO PERKS", [14, 11, 11, 10, 10, 13, 16, 11, 12, 12, 16, 11, 20, 9, 13, 13, 19, 9, 10, 11, 11, 12, 10, 4, 9, 9, 10, 4, 17, 11, 11, 8, 22, 18, 11, 8, 21, 18, 9, 12, 16, 11, 4, 14, 16, 8, 5, 12, 23, 15, 13, 15, 24, 18, 15, 18, 21, 15, 16, 15, 15, 11, 14, 12, 11, 11, 5, 15, 14, 15, 4, 16, 11, 9, 8, 9, 3, 1, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -7536,7 +7809,16 @@ ModRefs() {
         "GLASS CANNON", [10, 12, 12, 13, 13, 6, 9, 15, 14, 6, 12, 13, 14, 12, 16, 20, 10, 10, 14, 22, 10, 13, 18, 15, 12, 18, 16, 15, 15, 17, 9, 18, 17, 14, 8, 16, 15, 14, 5, 14, 13, 14, 5, 12, 8, 8, 9, 6, 7, 7, 11, 6, 14, 8, 11, 14, 13, 6, 11, 18, 10, 12, 15, 14, 12, 15, 16, 10, 12, 10, 13, 15, 12, 11, 14, 17, 9, 13, 16, 12, 13, 13, 14, 13, 17, 14, 14, 15, 10, 13, 16, 12, 9, 15, 17, 11, 14, 15, 15, 13, 16, 11, 10, 12, 18, 14, 11, 10, 17, 17, 15, 9, 13, 18, 19, 8, 12, 16, 17, 8, 6, 6, 6, 4, 0, 0, 0, 0],
         "TIME TRIAL", [16, 3, 3, 5, 21, 9, 9, 10, 14, 9, 9, 12, 11, 9, 7, 12, 16, 15, 12, 9, 17, 18, 15, 8, 18, 19, 13, 14, 18, 17, 9, 18, 12, 10, 3, 14, 7, 3, 0, 5, 12, 3, 3, 4, 17, 6, 6, 9, 16, 9, 9, 9, 19, 16, 15, 12, 19, 17, 15, 17, 11, 11, 13, 16, 11, 10, 15, 10, 16, 12, 17, 7, 13, 10, 17, 13, 10, 7, 11, 18, 5, 3, 3, 13, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "FATIGUE", [15, 12, 6, 9, 14, 13, 9, 9, 11, 13, 18, 9, 13, 10, 18, 10, 18, 9, 12, 13, 23, 15, 15, 15, 18, 14, 14, 11, 12, 10, 11, 11, 15, 8, 13, 17, 17, 3, 10, 15, 14, 3, 6, 10, 15, 9, 9, 13, 18, 12, 12, 13, 17, 14, 10, 12, 16, 13, 5, 15, 11, 5, 1, 11, 3, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        "EVOLUTION", [15, 13, 6, 14, 16, 15, 3, 13, 11, 12, 7, 9, 8, 8, 14, 10, 14, 9, 12, 9, 21, 10, 10, 12, 19, 10, 10, 13, 15, 15, 13, 11, 11, 12, 11, 14, 10, 6, 6, 15, 15, 9, 9, 14, 16, 9, 9, 10, 17, 6, 6, 7, 18, 6, 6, 8, 14, 6, 6, 8, 15, 10, 11, 10, 18, 11, 13, 12, 17, 10, 10, 12, 18, 15, 13, 12, 17, 16, 14, 10, 11, 14, 13, 9, 7, 10, 11, 10, 3, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        "EVOLUTION", [15, 13, 6, 14, 16, 15, 3, 13, 11, 12, 7, 9, 8, 8, 14, 10, 14, 9, 12, 9, 21, 10, 10, 12, 19, 10, 10, 13, 15, 15, 13, 11, 11, 12, 11, 14, 10, 6, 6, 15, 15, 9, 9, 14, 16, 9, 9, 10, 17, 6, 6, 7, 18, 6, 6, 8, 14, 6, 6, 8, 15, 10, 11, 10, 18, 11, 13, 12, 17, 10, 10, 12, 18, 15, 13, 12, 17, 16, 14, 10, 11, 14, 13, 9, 7, 10, 11, 10, 3, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    if !refs.Has("BORING") {
+        ; Signatures for the two bottom rows, sampled from the user's screenshot.
+        refs["BORING"] := [20, 13, 10, 13, 20, 17, 12, 15, 13, 14, 13, 12, 17, 9, 10, 15, 18, 7, 7, 13, 14, 11, 12, 7, 18, 16, 15, 10, 20, 18, 13, 14, 15, 12, 9, 11, 14, 10, 6, 7, 18, 17, 14, 8, 15, 16, 22, 8, 10, 10, 15, 7, 13, 5, 9, 14, 12, 1, 9, 16, 4, 0, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        refs["SIMPLE"] := [12, 11, 5, 10, 19, 13, 13, 13, 17, 9, 12, 10, 18, 10, 9, 8, 19, 18, 15, 7, 15, 18, 19, 8, 21, 13, 17, 13, 27, 10, 17, 12, 21, 8, 13, 5, 14, 10, 7, 7, 11, 9, 6, 13, 12, 9, 6, 14, 16, 13, 6, 14, 12, 8, 3, 9, 3, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    while (refs["BORING"].Length < 128)
+        refs["BORING"].Push(0)
+    while (refs["SIMPLE"].Length < 128)
+        refs["SIMPLE"].Push(0)
     return refs
 }
 
