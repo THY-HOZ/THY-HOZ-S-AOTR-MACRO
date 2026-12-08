@@ -1,5 +1,6 @@
 #Requires AutoHotkey v2.0
 #SingleInstance Force
+#MaxThreads 30
 ; Not started as administrator (no "Run as administrator" in the right-click menu, or a double click)?
 ; Relaunch itself elevated. Windows shows one "Do you want to allow this app" prompt, answer Yes.
 if !A_IsAdmin {
@@ -176,6 +177,7 @@ ColossalAberrant := (IniRead(IniFile, "opts", "ColossalAberrant", "0") = "1") ; 
 FaceForwardSpawn := (IniRead(IniFile, "opts", "FaceForwardSpawn", "1") = "1") ; Outskirts: auto-turn camera forward on spawn before starting macro
 FaceForwardBusy := false
 FaceForwardLastT := 0
+RejoinManualTest := false           ; true while a manual Rejoin now / Ctrl+Shift+F10 test is running (F3 cancels it immediately)
 OutskirtsTurnMethod := 1            ; 1 = RButton + relative mouse_event (proven in AOTR), 2 = RButton + locked MouseMove, 3 = Left/Right arrows
 DuoClicks := 0
 LastBorder := ""
@@ -377,6 +379,8 @@ SetTimer(DeathTick, 250)
 SetTimer(PromptTick, 600)
 SetTimer(DpiWarn, -3000)
 SetTimer(UpdateAuto, -8000)         ; a quiet look for a new release a few seconds after the start
+Hotkey("$*F1", (*) => RestartScript(), "P10")
+Hotkey("$*F3", (*) => TogglePause(), "P10")
 
 F6::Calibrate()
 F5::TestHere()
@@ -386,12 +390,10 @@ F5::TestHere()
 ^+F8::ToggleAutoStart()
 ^+F7::TogglePlayMode()
 ^+F6::ModPicker()
-F3::TogglePause()
 F9::SetupCheck()
-F1::RestartScript()
 F4::ShowScreen()
 F7::CalibrateLeave()
-^+F10::TestAutoRejoin()
+^+F10::SetTimer(TestAutoRejoin, -1)
 F10::RecordToggle()
 F2::OpenGuide()
 #HotIf BuiltIn
@@ -2033,9 +2035,12 @@ DuoLeave(why := "", solo := false) {
 
 ; Waits (up to 25 minutes) in the lobby until the host starts: the objectives panel shows, the cutscene is skipped and the macro starts.
 JoinerWait(st) {
+    global ScriptPaused, RejoinManualTest
     t0 := A_TickCount
     while (A_TickCount - t0 < 1500000) {
         if ScriptPaused {
+            if RejoinManualTest
+                return "cancelled"
             Sleep 250
             t0 += 250
             continue
@@ -2046,6 +2051,8 @@ JoinerWait(st) {
         r := WaitMatchReady(15000, false, true)
         if (r = "objectives")
             return "started"
+        if (r = "busy" && ScriptPaused && RejoinManualTest)
+            return "cancelled"
         scr := DetectScreen()
         for nm in ["lobby", "modes", "home", "search", "gamepage", "slots", "slotshover", "menu", "vip", "popup", "daily", "dialog", "lobbies", "map", "raid", "raidok", "mapok", "mapwrong", "modifiers"] {
             if (scr = nm)
@@ -3008,23 +3015,21 @@ AfkAlert(shot) {
     try SendAlert("warn", "AFK zone: CLAIM pressed, rejoining", "The game moved the account to the AFK zone (the *Are you still playing?* box was not answered).`nCLAIM was pressed and the macro is rejoining through the game link.", "", shot)
 }
 
-; ---- "ARE YOU STILL PLAYING?" box (appears at random in one of the 4 corners of the game window during a match; not answering it moves
-; the account to the AFK zone). Found by its shape, so its size and corner do not matter: a gold frame (two long thin gold lines,
-; the lower one 0.4 x the width below the upper one), a dark inside and the gold YES pill in the lower middle. Then YES is clicked.
+; ---- "ARE YOU STILL PLAYING?" box (can appear in any corner or mid-screen during a match; not answering moves
+; the account to the AFK zone). Scans the full Roblox client area in one grab (no corner dead zones or clipped boxes),
+; matching its exact shape: closed gold rectangular frame (bh ~ 0.41 * bw, all 4 borders gold), pure-black inside,
+; white "Are you still playing?" title text at top, and the gold YES pill in the lower middle. Then YES is clicked.
 PopupFind() {
     global WX, WY, WW, WH
-    rects := [[0, 30], [WW - 430, 30], [0, WH - 250], [WW - 430, WH - 250]]
-    for rc in rects {
-        gr := GrabRect(WX + rc[1], WY + rc[2], 430, 250)
-        if !IsObject(gr)
-            continue
-        res := ""
-        try res := PopupInGrab(gr)
-        FreeGrab(gr)
-        if IsObject(res)
-            return res
-    }
-    return ""
+    if (WW < 200 || WH < 150)
+        return ""
+    gr := GrabRect(WX, WY + 30, WW, WH - 30)
+    if !IsObject(gr)
+        return ""
+    res := ""
+    try res := PopupInGrab(gr)
+    FreeGrab(gr)
+    return res
 }
 
 PopupInGrab(gr) {
@@ -3032,16 +3037,21 @@ PopupInGrab(gr) {
     bits := gr.bits
     ox := gr.x0
     oy := gr.y0
+    gw := gr.w
+    gh := gr.h
+    stepX := 16
+    cols := gw // stepX
     lines := []
     cur := ""
-    Loop 250 {
+    Loop gh {
         y := A_Index - 1
+        rowOff := y * gw
         bs := -1
         be := -1
         s := -1
-        Loop 21 {
+        Loop cols {
             i := A_Index - 1
-            c := NumGet(bits, (y * 430 + i * 20) * 4, "UInt")
+            c := NumGet(bits, (rowOff + i * stepX) * 4, "UInt")
             r := (c >> 16) & 0xFF
             g := (c >> 8) & 0xFF
             b := c & 0xFF
@@ -3056,9 +3066,9 @@ PopupInGrab(gr) {
                 s := -1
             }
         }
-        if (s >= 0 && 21 - s >= 4 && (bs < 0 || 21 - s > be - bs + 1)) {
+        if (s >= 0 && cols - s >= 4 && (bs < 0 || cols - s > be - bs + 1)) {
             bs := s
-            be := 20
+            be := cols - 1
         }
         if (bs >= 0) {
             if (IsObject(cur) && cur[2] = y - 1 && Abs(cur[3] - bs) <= 1 && Abs(cur[4] - be) <= 1) {
@@ -3074,38 +3084,36 @@ PopupInGrab(gr) {
         if (l[2] - l[1] <= 6)
             thin.Push(l)
     }
-    if (thin.Length > 40)                  ; a very busy picture: not worth a closer look
+    if (thin.Length > 60)                  ; a very busy picture: not worth a closer look
         return ""
     for A in thin {
         ya := oy + A[1] + (A[2] - A[1]) // 2
-        x0 := ox + A[3] * 20
+        x0 := ox + A[3] * stepX
         while (x0 > ox && GoldD(GrabPx(gr, x0 - 1, ya)))
             x0 -= 1
-        x1 := ox + A[4] * 20
-        while (x1 < ox + 429 && GoldD(GrabPx(gr, x1 + 1, ya)))
+        x1 := ox + A[4] * stepX
+        while (x1 < ox + gw - 1 && GoldD(GrabPx(gr, x1 + 1, ya)))
             x1 += 1
         bw := x1 - x0 + 1
-        if (bw < 110 || bw > 470)
-            continue
-        if ((ox > WX && x0 <= ox + 1) || (ox + 430 < WX + WW && x1 >= ox + 428))   ; clipped horizontal HUD bar, not a real popup frame
+        if (bw < 105 || bw > 480)
             continue
         yT := oy + A[1]
         for B in thin {
             if (B[1] <= A[1])
                 continue
             bh := oy + B[2] - yT + 1
-            if (bh < 0.37 * bw || bh > 0.43 * bw)
+            if (bh < 0.36 * bw || bh > 0.45 * bw)
                 continue
             yb := oy + B[1] + (B[2] - B[1]) // 2
             if !(GoldD(GrabPx(gr, x0 + bw // 3, yb)) && GoldD(GrabPx(gr, x0 + bw // 2, yb)) && GoldD(GrabPx(gr, x0 + 2 * bw // 3, yb)))
                 continue
             cx := x0 + bw // 2
-            cy := Integer(yT + 0.772 * bh)
+            cy := Integer(yT + 0.765 * bh)
             if (cx >= WX + 240 && cx <= WX + 565 && cy >= WY + 530)                ; never click the bottom-center skill hotbar
                 continue
             vl := 0
             vr := 0
-            for frac in [0.25, 0.50, 0.75] {                                       ; real popup has closed left & right vertical gold borders
+            for frac in [0.25, 0.50, 0.75] {                                       ; closed left & right vertical gold borders
                 vy := Integer(yT + frac * bh)
                 if GrabGold(gr, x0, vy, 2)
                     vl += 1
@@ -3117,17 +3125,28 @@ PopupInGrab(gr) {
             nd := 0
             for q in [[0.12, 0.55], [0.88, 0.55], [0.12, 0.70], [0.88, 0.70], [0.12, 0.85], [0.88, 0.85]] {
                 c := GrabPx(gr, Integer(x0 + q[1] * bw), Integer(yT + q[2] * bh))
-                if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) < 230)
+                if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) < 180)
                     nd += 1
             }
             if (nd < 5)
                 continue
             ng := 0
-            for q in [[0.33, 0.772], [0.67, 0.772], [0.33, 0.70], [0.67, 0.70], [0.33, 0.84], [0.67, 0.84]] {
+            for q in [[0.35, 0.765], [0.65, 0.765], [0.35, 0.70], [0.65, 0.70], [0.35, 0.83], [0.65, 0.83]] {
                 if GoldD(GrabPx(gr, Integer(x0 + q[1] * bw), Integer(yT + q[2] * bh)))
                     ng += 1
             }
             if (ng < 5)
+                continue
+            wh := 0                                                                ; white "Are you still playing?" title text
+            for fx in [0.12, 0.20, 0.28, 0.36, 0.44, 0.52, 0.60, 0.68, 0.76, 0.84] {
+                px := Integer(x0 + fx * bw)
+                for fy in [0.18, 0.24, 0.30, 0.36] {
+                    c := GrabPx(gr, px, Integer(yT + fy * bh))
+                    if (((c >> 16) & 0xFF) >= 180 && ((c >> 8) & 0xFF) >= 180 && (c & 0xFF) >= 180)
+                        wh += 1
+                }
+            }
+            if (wh < 3)
                 continue
             return [cx, cy, bw, bh]
         }
@@ -3694,7 +3713,7 @@ BuildApp() {
     i := t.AddText("x262 y0 w172 h36 +0x200 Background1A1D27 cA3ABBE", "")
     i.SetFont("s9 Norm cA3ABBE", "Segoe UI")
     AppCtl["top_info"] := i
-    AddBtn(t, "Rejoin now (Ctrl+Shift+F10)", 262, 6, 172, 26, () => TestAutoRejoin())
+    AddBtn(t, "Rejoin now (Ctrl+Shift+F10)", 262, 6, 172, 26, () => SetTimer(TestAutoRejoin, -1))
     AddBtn(t, "Quick start", 440, 6, 78, 26, () => QuickStart())
     AddBtn(t, "Guide (F2)", 525, 6, 94, 26, () => OpenGuide(), true)
     AddBtn(t, "Settings", 627, 6, 90, 26, () => OpenSettings())
@@ -5992,8 +6011,9 @@ RobloxExe() {
 ; F1: restarts this script from scratch (all counters, timers and states are reset,
 ; settings are re-read from the top of this file, saved calibration is kept).
 RestartScript() {
+    try PlayStop()
     ToolTip("Restarting script...", TipX(), TipY(10))
-    Sleep 300
+    Sleep 50
     Reload()
 }
 
@@ -6408,7 +6428,7 @@ HudNow() {
 ; confirmation pass: the panel never shows on the win/fail screen, the lobby or the loading screens, so the first
 ; sighting is the start. Returns "objectives" when seen, "timeout" if not seen in maxMs, "busy" if a rejoin took over.
 WaitMatchReady(maxMs := 150000, abortOnBusy := false, pressOnSight := false) {
-    global fastStartResult, RaidWaiting
+    global fastStartResult, RaidWaiting, ScriptPaused, RejoinManualTest, busyReconnect
     fastStartResult := ""
     RaidWaiting := pressOnSight
     if pressOnSight
@@ -6424,7 +6444,7 @@ WaitMatchReady(maxMs := 150000, abortOnBusy := false, pressOnSight := false) {
             if (abortOnBusy && busyReconnect)
                 return "busy"
             if ScriptPaused {              ; paused: never press F8 here
-                if abortOnBusy
+                if (abortOnBusy || RejoinManualTest)
                     return "busy"
                 t += 200
                 Sleep 200
@@ -7345,8 +7365,20 @@ RejoinSequence(expectDialogFirst) {
 ;
 ; All positions are for a 1920x1080 screen, like the rest of this script.
 
+; Interruptible sleep for rejoin waits: returns false immediately if F3 cancels a manual rejoin test.
+RejoinSleep(ms) {
+    global ScriptPaused, RejoinManualTest
+    endT := A_TickCount + ms
+    while (A_TickCount < endT) {
+        if (ScriptPaused && RejoinManualTest)
+            return false
+        Sleep Min(150, Max(1, endT - A_TickCount))
+    }
+    return !(ScriptPaused && RejoinManualTest)
+}
+
 AutoRejoinOnce() {
-    global RejoinTimeoutSeconds, HomeTileX, HomeTileY, runStart, GamePlaceId, ForceLink, AfkForceLink
+    global RejoinTimeoutSeconds, HomeTileX, HomeTileY, runStart, GamePlaceId, ForceLink, AfkForceLink, ScriptPaused, RejoinManualTest
     RejoinLog("Automatic rejoin started")
     StopMainHard()                         ; the main macro must be OFF: it would click on its own
     st := Map("typed", 0, "typeTries", 0, "dlg", 0, "vip", 0, "rounds", 0, "starts", 0, "modFail", 0, "enter", false, "mods", (ModSkip || (ModifiersWanted.Length = 0 && !ModExact)), "iconMiss", 0, "noCreate", 0, "raidCreated", 0, "difficultyTries", 0, "difficultyWarned", false, "difficultyConfirmed", false, "rl", 0)
@@ -7373,10 +7405,19 @@ AutoRejoinOnce() {
         st["deepT"] := A_TickCount
         RejoinLog("rejoin: starting AOTR with its game link (start of the attempt)")
         try Run("roblox://experiences/start?placeId=" GamePlaceId)
-        Sleep 1500
+        if !RejoinSleep(1500) {
+            RejoinLog("rejoin test cancelled by Pause (F3)")
+            ToolTip()
+            return false
+        }
     }
     while (A_TickCount - startT < RejoinTimeoutSeconds * 1000) {
-        if ScriptPaused {                  ; paused: wait here, the timeouts stand still
+        if ScriptPaused {                  ; paused: cancel manual rejoin test at once, or wait cleanly during auto-rejoin
+            if RejoinManualTest {
+                RejoinLog("rejoin test cancelled by Pause (F3)")
+                ToolTip()
+                return false
+            }
             Sleep 250
             startT += 250
             sameSince += 250
@@ -7422,7 +7463,11 @@ AutoRejoinOnce() {
                     st["deepT"] := A_TickCount
                     st.Delete("inGame")
                     sameSince := A_TickCount
-                    Sleep 6000
+                    if !RejoinSleep(6000) {
+                        RejoinLog("rejoin test cancelled by Pause (F3)")
+                        ToolTip()
+                        return false
+                    }
                     continue
                 }
             }
@@ -7438,6 +7483,11 @@ AutoRejoinOnce() {
             jr := JoinerWait(st)
             if (jr = "started")
                 return FinishRejoin()
+            if (jr = "cancelled") {
+                RejoinLog("rejoin test cancelled by Pause (F3)")
+                ToolTip()
+                return false
+            }
             st.Delete("jc")
             continue
         }
@@ -7612,6 +7662,11 @@ AutoRejoinOnce() {
                     started := false
                     t0 := A_TickCount
                     while (A_TickCount - t0 < 2500) {         ; leave the moment the lobby is gone
+                        if (ScriptPaused && RejoinManualTest) {
+                            RejoinLog("rejoin test cancelled by Pause (F3)")
+                            ToolTip()
+                            return false
+                        }
                         Sleep 120
                         sc2 := DetectScreen()
                         if (sc2 != "matchlobby" && sc2 != "modifiers") {   ; (the MODIFIERS box open = START did not work)
@@ -7625,6 +7680,11 @@ AutoRejoinOnce() {
                         ToolTip("Rejoin: waiting for the objectives panel", TipX(), TipY(70))
                         lr := WaitMatchReady(DuoActive() ? 900000 : 150000, false, true)   ; (a duo match waits for the 2nd player's loading)
                         RejoinLog("loading screens: " lr)
+                        if (lr = "busy" && ScriptPaused && RejoinManualTest) {
+                            RejoinLog("rejoin test cancelled by Pause (F3)")
+                            ToolTip()
+                            return false
+                        }
                         if (lr = "dialog") {                  ; error box (Connection Failed ...): the loop below clicks Leave and starts over
                             if st.Has("inGame")
                                 st.Delete("inGame")      ; (the key must be GONE: the unknown-screen link fallback tests .Has())
@@ -7644,6 +7704,8 @@ AutoRejoinOnce() {
                 } else if HandleModifiers() {
                     ClickAt(WinPosX(960, 401), WinPosY(874, 482))
                     st["mods"] := true
+                } else if (ScriptPaused && RejoinManualTest) {
+                    continue
                 } else {
                     st["modFail"] += 1       ; couldn't set every box: don't sit there forever, press BACK and go on
                     if (st["modFail"] >= 2) {
@@ -7993,7 +8055,7 @@ ColorDiff(c1, c2) {
 
 ; Roblox isn't running: start the game directly (only possible with GamePlaceId).
 LaunchGame() {
-    global GamePlaceId
+    global GamePlaceId, ScriptPaused, RejoinManualTest
     if (GamePlaceId = "") {
         RejoinLog("Roblox is not running and GamePlaceId is empty: can't start it")
         return false
@@ -8002,11 +8064,18 @@ LaunchGame() {
     try Run("roblox://experiences/start?placeId=" GamePlaceId)
     endT := A_TickCount + 90000
     while (A_TickCount < endT) {
+        if (ScriptPaused && RejoinManualTest)
+            return false
         if RobloxRunning() {
-            Sleep 10000
+            wEnd := A_TickCount + 10000
+            while (A_TickCount < wEnd) {
+                if (ScriptPaused && RejoinManualTest)
+                    return false
+                Sleep 200
+            }
             return true
         }
-        Sleep 1000
+        Sleep 250
     }
     return false
 }
@@ -8108,9 +8177,14 @@ GameIconOk() {
 }
 
 FinishRejoin() {
-    global fastStartResult
-    while ScriptPaused
+    global fastStartResult, ScriptPaused, RejoinManualTest
+    while ScriptPaused {
+        if RejoinManualTest {
+            ToolTip()
+            return false
+        }
         Sleep 250
+    }
     ToolTip("Rejoin: lobby ready, starting the main macro", TipX(), TipY(70))
     if (fastStartResult != "") {           ; F8 was already pressed the moment OBJECTIVES showed up
         r := (fastStartResult = "blind") ? 1 : ConfirmStarted()
@@ -8132,7 +8206,7 @@ FinishRejoin() {
 ; rejoin_assets), the list is scrolled one step at a time until that label is fully in view, and the box is
 ; clicked only while it is NOT ticked (checked again after every click).
 HandleModifiers() {
-    global ModifiersWanted, ModExact
+    global ModifiersWanted, ModExact, ScriptPaused, RejoinManualTest
     if WinMode
         return HandleModifiersWin()
     want := Map()
@@ -8148,9 +8222,20 @@ HandleModifiers() {
     stall := 0
     deadWheel := 0
     Loop 40 {
+        if ScriptPaused {
+            if RejoinManualTest
+                return false
+            while ScriptPaused {
+                if RejoinManualTest
+                    return false
+                Sleep 200
+            }
+        }
         rows := WithSnap(ModRows)           ; which modifier is on which line right now (read from the text's shape)
         if IsObject(rows) {
             for r in rows {
+                if (ScriptPaused && RejoinManualTest)
+                    return false
                 name := r[1]
                 if (!todo.Has(name) || done.Has(name))
                     continue
@@ -8440,7 +8525,7 @@ TitleOkWin() {
 
 ; ---- modifier list, windowed. Rows have a fixed 34.5 px pitch; the scroll handle tells how far the list moved.
 HandleModifiersWin() {
-    global ModifiersWanted, ModExact
+    global ModifiersWanted, ModExact, ScriptPaused, RejoinManualTest
     names := ModList()
     rowCount := names.Length
     want := Map()
@@ -8455,15 +8540,27 @@ HandleModifiersWin() {
     MouseMove WX + 330, WY + 385, 0
     Sleep 100
     Loop 14 {                              ; all the way to the top first
+        if (ScriptPaused && RejoinManualTest)
+            return false
         Send "{WheelUp}"
         Sleep 60
     }
-    Sleep 600
+    if !RejoinSleep(600)
+        return false
     lastThumb := -999
     lastThumbHeight := 60
     same := 0
     first := true
     Loop 30 {
+        if ScriptPaused {
+            if RejoinManualTest
+                return false
+            while ScriptPaused {
+                if RejoinManualTest
+                    return false
+                Sleep 200
+            }
+        }
         res := WithSnap(ModScanWin)
         thumb := 309
         thumbHeight := 60
@@ -8483,6 +8580,8 @@ HandleModifiersWin() {
         thumbTravel := 466 - 309 - thumbHeight
         off := (thumb - 309) * maxOffset / thumbTravel
         for t in tops {
+            if (ScriptPaused && RejoinManualTest)
+                return false
             c := t + 10
             if (c < 316 || c > 456)
                 continue
@@ -9293,15 +9392,20 @@ CalibrateLeave() {
 
 ; Ctrl+Shift+F10 = run the whole automatic rejoin from whatever screen is showing now
 TestAutoRejoin() {
-    global busyReconnect, ForceLink
+    global busyReconnect, ForceLink, RejoinManualTest, ScriptPaused
     if busyReconnect
         return
+    if ScriptPaused
+        TogglePause()                      ; starting a manual test unpauses if paused so it can run (press F3 again to cancel)
     busyReconnect := true
+    RejoinManualTest := true
     ForceLink := true
     ok := false
     try ok := AutoRejoinOnce()
+    cancelled := (ScriptPaused && !ok)
+    RejoinManualTest := false
     busyReconnect := false
-    ToolTip("Automatic rejoin test: " (ok ? "finished, main macro running" : "FAILED (see mission_failed_f8.log)"), TipX(), TipY(10))
+    ToolTip("Automatic rejoin test: " (ok ? "finished, main macro running" : (cancelled ? "cancelled (Paused)" : "FAILED (see mission_failed_f8.log)")), TipX(), TipY(10))
     SetTimer(() => ToolTip(), -6000)
 }
 
