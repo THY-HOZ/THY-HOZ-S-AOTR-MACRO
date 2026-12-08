@@ -19,7 +19,7 @@ try ProcessSetPriority("High")                     ; the OBJECTIVES watcher keep
 DllCall("winmm\timeBeginPeriod", "UInt", 1)        ; 1 ms timer resolution, so Sleep 1 really is ~1 ms
 OnExit(ReleaseTimer)
 ; ---- updates: the script asks this page for the newest version number (version.txt). A higher number = a new release. ----
-ScriptVersion := "5.9"                             ; this script is UPDATE 5.1 (a number like 5.1 or 6; version.txt on GitHub holds the newest one)
+ScriptVersion := "6.0"                             ; this script is UPDATE 5.1 (a number like 5.1 or 6; version.txt on GitHub holds the newest one)
 UpdateVerUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/version.txt"
 UpdateScriptUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/UPD5_AOTR_Macro.ahk"
 
@@ -207,6 +207,8 @@ else if (MacroActive != "")
     try IniWrite(MacroActive, IniFile, "maps", "Macro_" . CurMap)
 MacroLoaded := ""
 MacroPlaying := false
+AfkForceLink := false              ; set by the AFK-zone handler: the next rejoin starts with the game link whatever screen it sees
+AfkHandling := false
 ForceLink := false                  ; true for the one rejoin started by hand ("Rejoin now"): its first step is always the game link
 MacroEv := []
 MacroDur := 0
@@ -365,6 +367,8 @@ SetTimer(StuckWatch, 5000)
 SetTimer(SkipTick, 80)
 SetTimer(ChestTick, 150)         ; (speeds itself up to 60 ms while the chests screen is showing)
 SetTimer(InjuryTick, 300)
+SetTimer(AfkTick, 250)
+SetTimer(PopupTick, 1000)
 SetTimer(DeathTick, 250)
 SetTimer(PromptTick, 600)
 SetTimer(DpiWarn, -3000)
@@ -2880,6 +2884,254 @@ DeathTick() {
     }
 }
 
+; ---- AFK ZONE ("Are you still playing?" was not answered, the game moves the account to the AFK zone) ----
+; Seen by: the big gold title "AFK ZONE" at the top, the white "Time until next Payout" text in the middle and the gold CLAIM pill at
+; the bottom, with dark (not gold) surroundings around the pill, so a white / gold flash over the whole screen can not look like it.
+AfkZoneLook() {
+    global WX, WY
+    gt := GrabRect(WX + 330, WY + 44, 160, 28)
+    if !IsObject(gt)
+        return false
+    t := 0
+    y := WY + 47
+    while (y <= WY + 68) {
+        x := WX + 336
+        while (x <= WX + 483) {
+            if GoldD(GrabPx(gt, x, y))
+                t += 1
+            x += 2
+        }
+        y += 2
+    }
+    FreeGrab(gt)
+    if (t < 110)                           ; the real title gives about 190
+        return false
+    gw := GrabRect(WX + 320, WY + 214, 170, 20)
+    if !IsObject(gw)
+        return false
+    wn := InjWhiteN(gw, 320, 216, 481, 231)
+    FreeGrab(gw)
+    if (wn < 60)                           ; the "Time until next Payout" text gives about 330
+        return false
+    gp := GrabRect(WX + 320, WY + 555, 170, 45)
+    if !IsObject(gp)
+        return false
+    n := 0
+    for x in [362, 374, 386, 414, 426, 438] {
+        for y in [573, 589] {
+            if GoldD(GrabPx(gp, WX + x, WY + y))
+                n += 1
+        }
+    }
+    bad := 0
+    for q in [[330, 581], [474, 581], [400, 560]] {
+        if GoldD(GrabPx(gp, WX + q[1], WY + q[2]))
+            bad += 1
+    }
+    FreeGrab(gp)
+    return (n >= 11 && bad = 0)
+}
+
+AfkTick() {
+    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling
+    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling)
+        return
+    a := false
+    try a := AfkZoneLook()
+    if !a
+        return
+    Sleep 40                               ; one more look right away (not a flash)
+    a := false
+    try a := AfkZoneLook()
+    if a
+        AfkZoneHandle()
+}
+
+AfkZoneHandle() {
+    global WX, WY, busyReconnect, AfkHandling, AfkForceLink, lastRoundTick, runStart, MacroPlaying, BuiltIn
+    global dcActive, dcCount, reconnectTries, StatusMsgs
+    AfkHandling := true
+    busyReconnect := true                  ; the mission-end watcher and the others stand still
+    RejoinLog("AFK ZONE seen: stopping the macro, pressing CLAIM, then rejoining through the game link")
+    ok := false
+    try {
+        snap := 0
+        try snap := CaptureSnap()          ; frozen copy for the Discord alert (a few ms)
+        try PlayStop()                     ; the running macro stops FIRST: the built-in one (keys + mouse released) ...
+        if !BuiltIn
+            try StopMainHard(true)         ; ... or the TinyTask main macro (checked, with a blind F8 as the last resort)
+        try WinActivate("ahk_exe " RobloxExe())
+        Loop 2 {
+            try ClickAt(WX + 400, WY + 581)    ; CLAIM
+            Sleep 250
+            again := false
+            try again := AfkZoneLook()
+            if !again
+                break
+        }
+        try PlayStop()                     ; (once more: nothing may have started it again meanwhile)
+        shot := ""
+        if IsObject(snap) {
+            try shot := TakeShot("afk", snap)
+            FreeSnap(snap)
+        }
+        if StatusMsgs
+            SetTimer(AfkAlert.Bind(shot), -1)
+        runStart := 0                      ; the run was cut short: its time is not reported
+        AfkForceLink := true
+        ok := RejoinSequence(false)
+    }
+    busyReconnect := false
+    ToolTip()
+    lastRoundTick := A_TickCount           ; the stuck timer starts again for the new mission
+    dcActive := false
+    dcCount := 0
+    reconnectTries := 0
+    AfkHandling := false
+    if ok {
+        RejoinLog("AFK ZONE: back in the game, main macro running")
+    } else {
+        RejoinLog("AFK ZONE: the rejoin FAILED")
+        shot2 := ""
+        try shot2 := TakeShot("afk_failed")
+        try SendAlert("fatal", "Could not get back in", "The account was in the AFK zone and the rejoin failed.`nThe macro is **OFF**.", Ping(PingOnGaveUp), shot2)
+    }
+}
+
+AfkAlert(shot) {
+    try SendAlert("warn", "AFK zone: CLAIM pressed, rejoining", "The game moved the account to the AFK zone (the *Are you still playing?* box was not answered).`nCLAIM was pressed and the macro is rejoining through the game link.", "", shot)
+}
+
+; ---- "ARE YOU STILL PLAYING?" box (appears at random in one of the 4 corners of the game window during a match; not answering it moves
+; the account to the AFK zone). Found by its shape, so its size and corner do not matter: a gold frame (two long thin gold lines,
+; the lower one 0.4 x the width below the upper one), a dark inside and the gold YES pill in the lower middle. Then YES is clicked.
+PopupFind() {
+    global WX, WY, WW, WH
+    rects := [[0, 30], [WW - 430, 30], [0, WH - 250], [WW - 430, WH - 250]]
+    for rc in rects {
+        gr := GrabRect(WX + rc[1], WY + rc[2], 430, 250)
+        if !IsObject(gr)
+            continue
+        res := ""
+        try res := PopupInGrab(gr)
+        FreeGrab(gr)
+        if IsObject(res)
+            return res
+    }
+    return ""
+}
+
+PopupInGrab(gr) {
+    bits := gr.bits
+    ox := gr.x0
+    oy := gr.y0
+    lines := []
+    cur := ""
+    Loop 250 {
+        y := A_Index - 1
+        bs := -1
+        be := -1
+        s := -1
+        Loop 21 {
+            i := A_Index - 1
+            c := NumGet(bits, (y * 430 + i * 20) * 4, "UInt")
+            r := (c >> 16) & 0xFF
+            g := (c >> 8) & 0xFF
+            b := c & 0xFF
+            if (r >= 120 && g >= 85 && r - b >= 55 && r >= g) {
+                if (s < 0)
+                    s := i
+            } else if (s >= 0) {
+                if (i - s >= 4 && (bs < 0 || i - s > be - bs + 1)) {
+                    bs := s
+                    be := i - 1
+                }
+                s := -1
+            }
+        }
+        if (s >= 0 && 21 - s >= 4 && (bs < 0 || 21 - s > be - bs + 1)) {
+            bs := s
+            be := 20
+        }
+        if (bs >= 0) {
+            if (IsObject(cur) && cur[2] = y - 1 && Abs(cur[3] - bs) <= 1 && Abs(cur[4] - be) <= 1) {
+                cur[2] := y
+            } else {
+                cur := [y, y, bs, be]
+                lines.Push(cur)
+            }
+        }
+    }
+    thin := []
+    for l in lines {
+        if (l[2] - l[1] <= 6)
+            thin.Push(l)
+    }
+    if (thin.Length > 40)                  ; a very busy picture: not worth a closer look
+        return ""
+    for A in thin {
+        ya := oy + A[1] + (A[2] - A[1]) // 2
+        x0 := ox + A[3] * 20
+        while (x0 > ox && GoldD(GrabPx(gr, x0 - 1, ya)))
+            x0 -= 1
+        x1 := ox + A[4] * 20
+        while (x1 < ox + 429 && GoldD(GrabPx(gr, x1 + 1, ya)))
+            x1 += 1
+        bw := x1 - x0 + 1
+        if (bw < 110 || bw > 470)
+            continue
+        yT := oy + A[1]
+        for B in thin {
+            if (B[1] <= A[1])
+                continue
+            bh := oy + B[2] - yT + 1
+            if (bh < 0.37 * bw || bh > 0.43 * bw)
+                continue
+            yb := oy + B[1] + (B[2] - B[1]) // 2
+            if !(GoldD(GrabPx(gr, x0 + bw // 3, yb)) && GoldD(GrabPx(gr, x0 + bw // 2, yb)) && GoldD(GrabPx(gr, x0 + 2 * bw // 3, yb)))
+                continue
+            nd := 0
+            for q in [[0.12, 0.55], [0.88, 0.55], [0.12, 0.70], [0.88, 0.70], [0.12, 0.85], [0.88, 0.85]] {
+                c := GrabPx(gr, Integer(x0 + q[1] * bw), Integer(yT + q[2] * bh))
+                if (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF) < 230)
+                    nd += 1
+            }
+            if (nd < 5)
+                continue
+            ng := 0
+            for q in [[0.33, 0.772], [0.67, 0.772], [0.33, 0.70], [0.67, 0.70], [0.33, 0.84], [0.67, 0.84]] {
+                if GoldD(GrabPx(gr, Integer(x0 + q[1] * bw), Integer(yT + q[2] * bh)))
+                    ng += 1
+            }
+            if (ng < 5)
+                continue
+            return [x0 + bw // 2, Integer(yT + 0.772 * bh), bw, bh]
+        }
+    }
+    return ""
+}
+
+PopupTick() {
+    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling
+    static lastClick := 0
+    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling)
+        return
+    if (A_TickCount - lastClick < 2500)
+        return
+    r := ""
+    try r := PopupFind()
+    if !IsObject(r)
+        return
+    Sleep 50                               ; one more look (not a flash) and the box must still be at the same place
+    r2 := ""
+    try r2 := PopupFind()
+    if (!IsObject(r2) || Abs(r2[1] - r[1]) > 6 || Abs(r2[2] - r[2]) > 6)
+        return
+    lastClick := A_TickCount
+    RejoinLog("ARE YOU STILL PLAYING box seen (" r2[3] " px wide): clicking YES at " r2[1] ", " r2[2])
+    try ClickAt(r2[1], r2[2])
+}
+
 InjuryTick() {
     global WinMode, WW, WX, WY, ScriptPaused, busyReconnect, AutoStartEnd, HealInjuries
     static st := 0            ; 0 idle, 1 healing
@@ -3412,7 +3664,7 @@ BuildApp() {
     t := NewPanel()
     TopGui := t
     AddCard(t, 0, 0, 801, 38, "1A1D27")
-    b := t.AddText("x16 y0 w240 h36 +0x200 Background1A1D27 cE9B44C", "PEPE STOLEN AOTR MACRO")
+    b := t.AddText("x16 y0 w240 h36 +0x200 Background1A1D27 cE9B44C", "THY HOZ's AOTR MACRO")
     b.SetFont("s11 Norm cE9B44C", "Segoe UI Semibold")
     t.AddText("x1 y36 w799 h2 Background6B5420")                  ; thin gold line under the title bar
     i := t.AddText("x262 y0 w172 h36 +0x200 Background1A1D27 cA3ABBE", "")
@@ -6424,7 +6676,7 @@ RejoinSequence(expectDialogFirst) {
 ; All positions are for a 1920x1080 screen, like the rest of this script.
 
 AutoRejoinOnce() {
-    global RejoinTimeoutSeconds, HomeTileX, HomeTileY, runStart, GamePlaceId, ForceLink
+    global RejoinTimeoutSeconds, HomeTileX, HomeTileY, runStart, GamePlaceId, ForceLink, AfkForceLink
     RejoinLog("Automatic rejoin started")
     StopMainHard()                         ; the main macro must be OFF: it would click on its own
     st := Map("typed", 0, "typeTries", 0, "dlg", 0, "vip", 0, "rounds", 0, "starts", 0, "modFail", 0, "enter", false, "mods", (ModSkip || (ModifiersWanted.Length = 0 && !ModExact)), "iconMiss", 0, "noCreate", 0, "raidCreated", 0, "difficultyTries", 0, "difficultyWarned", false, "difficultyConfirmed", false, "rl", 0)
@@ -6442,6 +6694,10 @@ AutoRejoinOnce() {
     ; when the screen is NOT one of those (Roblox home / search / a game page, an error box, an unknown screen, a match).
     ; A look-alike screen of another game is caught by the "no progress for 15 s" rule below.
     flow := (scr0 = "lobby" || scr0 = "modes" || scr0 = "lobbies" || scr0 = "raid" || scr0 = "raidok" || scr0 = "map" || scr0 = "mapok" || scr0 = "mapwrong" || scr0 = "matchlobby" || scr0 = "modifiers" || scr0 = "slots" || scr0 = "menu" || scr0 = "vip" || scr0 = "popup" || scr0 = "daily" || scr0 = "custom")
+    if AfkForceLink {                      ; coming from the AFK zone: leave it with the game link, whatever the screen looks like
+        flow := false
+        AfkForceLink := false
+    }
     if (GamePlaceId != "" && RobloxRunning() && !flow) {
         st["deep"] := true
         st["deepT"] := A_TickCount
