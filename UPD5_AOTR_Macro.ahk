@@ -19,7 +19,7 @@ try ProcessSetPriority("High")                     ; the OBJECTIVES watcher keep
 DllCall("winmm\timeBeginPeriod", "UInt", 1)        ; 1 ms timer resolution, so Sleep 1 really is ~1 ms
 OnExit(ReleaseTimer)
 ; ---- updates: the script asks this page for the newest version number (version.txt). A higher number = a new release. ----
-ScriptVersion := "6.0"                             ; this script is UPDATE 5.1 (a number like 5.1 or 6; version.txt on GitHub holds the newest one)
+ScriptVersion := "6.1"                             ; this script is UPDATE 6.1 (version.txt on GitHub must match this number)
 UpdateVerUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/version.txt"
 UpdateScriptUrl := "https://raw.githubusercontent.com/THY-HOZ/THY-HOZ-S-AOTR-MACRO/refs/heads/main/UPD5_AOTR_Macro.ahk"
 
@@ -173,6 +173,10 @@ DuoRaid := (IniRead(IniFile, "opts", "DuoRaid", "0") = "1")      ; duo raids: wa
 DuoHost := (IniRead(IniFile, "opts", "DuoHost", "1") = "1")      ; ON = you host, OFF = you join the topmost lobby
 ColossalRole := (IniRead(IniFile, "opts", "ColossalRole", "Beast") = "Colossal") ? "Colossal" : "Beast"   ; Colossal raid roles (no function yet)
 ColossalAberrant := (IniRead(IniFile, "opts", "ColossalAberrant", "0") = "1") ; OFF = Freedom (S Grade), ON = Aberrant (A Grade)
+FaceForwardSpawn := (IniRead(IniFile, "opts", "FaceForwardSpawn", "1") = "1") ; Outskirts: auto-turn camera forward on spawn before starting macro
+FaceForwardBusy := false
+FaceForwardLastT := 0
+OutskirtsTurnMethod := 1            ; 1 = RButton + relative mouse_event (proven in AOTR), 2 = RButton + locked MouseMove, 3 = Left/Right arrows
 DuoClicks := 0
 LastBorder := ""
 LeftBase := 0
@@ -376,6 +380,7 @@ SetTimer(UpdateAuto, -8000)         ; a quiet look for a new release a few secon
 
 F6::Calibrate()
 F5::TestHere()
+^+F5::TestFaceForward()
 ^+F9::WebhookTest()
 ^+F11::ToggleStuck()
 ^+F8::ToggleAutoStart()
@@ -1531,6 +1536,7 @@ F5             Test how much of the end screen is detected
 F8             Start / stop your macro (built-in macro ON)
 F9             Setup check (finds problems)
 F10            Start / stop recording a macro
+Ctrl+Shift+F5  Test Outskirts face-forward camera align now
 Ctrl+Shift+F6  Choose modifiers
 Ctrl+Shift+F7  Join VIP server ON / OFF
 Ctrl+Shift+F8  Auto retry and start ON / OFF
@@ -2644,10 +2650,10 @@ SkipLook() {
 }
 
 SkipTick() {
-    global WinMode, WW, WX, WY, CurMap, ScriptPaused, busyReconnect, AutoStartEnd, RaidWaiting, MacroPlaying
+    global WinMode, WW, WX, WY, CurMap, ScriptPaused, busyReconnect, AutoStartEnd, RaidWaiting, MacroPlaying, FaceForwardBusy
     static lastPress := 0
     static seenN := 0
-    if (!WinMode || WW <= 0) {   ; nothing else blocks it (not the map, not pause, not a rejoin in progress)
+    if (!WinMode || WW <= 0 || FaceForwardBusy) {   ; do not steal focus/mouse while spawn alignment holds RButton
         seenN := 0
         return
     }
@@ -2707,9 +2713,9 @@ PromptVisible() {
 }
 
 PromptTick() {
-    global ScriptPaused
+    global ScriptPaused, FaceForwardBusy
     static last := 0
-    if (ScriptPaused || A_TickCount - last < 2500)
+    if (ScriptPaused || FaceForwardBusy || A_TickCount - last < 2500)
         return
     if PromptVisible() {
         last := A_TickCount
@@ -2933,8 +2939,8 @@ AfkZoneLook() {
 }
 
 AfkTick() {
-    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling
-    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling)
+    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling, FaceForwardBusy
+    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling || FaceForwardBusy)
         return
     a := false
     try a := AfkZoneLook()
@@ -3022,6 +3028,7 @@ PopupFind() {
 }
 
 PopupInGrab(gr) {
+    global WX, WY, WW
     bits := gr.bits
     ox := gr.x0
     oy := gr.y0
@@ -3080,6 +3087,8 @@ PopupInGrab(gr) {
         bw := x1 - x0 + 1
         if (bw < 110 || bw > 470)
             continue
+        if ((ox > WX && x0 <= ox + 1) || (ox + 430 < WX + WW && x1 >= ox + 428))   ; clipped horizontal HUD bar, not a real popup frame
+            continue
         yT := oy + A[1]
         for B in thin {
             if (B[1] <= A[1])
@@ -3089,6 +3098,21 @@ PopupInGrab(gr) {
                 continue
             yb := oy + B[1] + (B[2] - B[1]) // 2
             if !(GoldD(GrabPx(gr, x0 + bw // 3, yb)) && GoldD(GrabPx(gr, x0 + bw // 2, yb)) && GoldD(GrabPx(gr, x0 + 2 * bw // 3, yb)))
+                continue
+            cx := x0 + bw // 2
+            cy := Integer(yT + 0.772 * bh)
+            if (cx >= WX + 240 && cx <= WX + 565 && cy >= WY + 530)                ; never click the bottom-center skill hotbar
+                continue
+            vl := 0
+            vr := 0
+            for frac in [0.25, 0.50, 0.75] {                                       ; real popup has closed left & right vertical gold borders
+                vy := Integer(yT + frac * bh)
+                if GrabGold(gr, x0, vy, 2)
+                    vl += 1
+                if GrabGold(gr, x1, vy, 2)
+                    vr += 1
+            }
+            if (vl < 2 || vr < 2)
                 continue
             nd := 0
             for q in [[0.12, 0.55], [0.88, 0.55], [0.12, 0.70], [0.88, 0.70], [0.12, 0.85], [0.88, 0.85]] {
@@ -3105,16 +3129,16 @@ PopupInGrab(gr) {
             }
             if (ng < 5)
                 continue
-            return [x0 + bw // 2, Integer(yT + 0.772 * bh), bw, bh]
+            return [cx, cy, bw, bh]
         }
     }
     return ""
 }
 
 PopupTick() {
-    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling
+    global WinMode, WW, ScriptPaused, busyReconnect, AfkHandling, FaceForwardBusy
     static lastClick := 0
-    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling)
+    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || AfkHandling || FaceForwardBusy)
         return
     if (A_TickCount - lastClick < 2500)
         return
@@ -3133,7 +3157,7 @@ PopupTick() {
 }
 
 InjuryTick() {
-    global WinMode, WW, WX, WY, ScriptPaused, busyReconnect, AutoStartEnd, HealInjuries
+    global WinMode, WW, WX, WY, ScriptPaused, busyReconnect, AutoStartEnd, HealInjuries, FaceForwardBusy
     static st := 0            ; 0 idle, 1 healing
     static clicks := 0
     static lastClick := 0
@@ -3142,7 +3166,7 @@ InjuryTick() {
     static startT := 0
     static lastSeen := 0
     static retryT := 0
-    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || !AutoStartEnd || !HealInjuries)
+    if (!WinMode || WW <= 0 || ScriptPaused || busyReconnect || FaceForwardBusy || !AutoStartEnd || !HealInjuries)
         return
     now := A_TickCount
     SetTimer(InjuryTick, (st = 1) ? 90 : 300)   ; quiet while nothing is wrong, fast while healing
@@ -3986,27 +4010,15 @@ UpdateInstall(newV) {
 ChangelogText() {
     return "UPDATE " ScriptVersion "`n`n"
         . "NEW`n"
-        . "- New look: easier to read, hover any button for help.`n"
-        . "- Quick start (top bar): 6 steps with green ticks.`n"
-        . "- Record makes a NEW macro. Manage can import and export macros to share.`n"
-        . "- Ping options: choose what pings you.`n"
-        . "- New Discord reports and alerts.`n"
-        . "- Save diagnostics (Settings) for support.`n"
-        . "- Injuries: clicks HEAL until none are left, then RETRY.`n"
-        . "- Settings: choose how many minutes until stuck.`n"
-        . "- Modifiers are saved per mission / raid.`n"
-        . "- Duo raids (host or joiner), 2nd player check with TAB.`n"
-        . "- Loop macro switch: repeat or fire once.`n"
-        . "- Updates: Settings > Check for updates.`n"
-        . "- Switch texts follow the switch.`n"
-        . "- Colossal Titan: coming soon.`n`n"
+        . "- Outskirts auto face-forward on spawn: turns camera straight before starting (FOG ON/OFF, no Shift Lock).`n"
+        . "- Test face forward anytime: Ctrl+Shift+F5 or Settings (toggleable in Settings).`n"
+        . "- Colossal Titan difficulty switch (S GRADE / A GRADE).`n`n"
         . "FIXED`n"
-        . "- RETREAT COMPLETED counts as a fail.`n"
-        . "- Works when a button is dark (hovered).`n"
-        . "- Rejoin: other Roblox looks, game link fallback.`n"
-        . "- Cutscene skip more reliable (every cutscene).`n"
-        . "- Rejoin: game link first, faster steps.`n"
-        . "- Raid chests, RETRY with HEAL button, wrong WIN / DEFEAT report."
+        . "- AFK 'Are you still playing?' watcher no longer clicks skill slot 4 / bottom hotbar.`n"
+        . "- Background popup timers paused while aligning spawn camera (no pitch-down glitch).`n"
+        . "- Accurate alignment from far-back concrete, front edge, and near REFILLS popups.`n`n"
+        . "FROM 6.0`n"
+        . "- Built-in macro recorder + import/export, Quick start, injury HEAL, duo raids, per-map modifiers, Discord reports & auto-updates."
 }
 
 NewPanel() {
@@ -4263,7 +4275,7 @@ HoverSet(entry, idx) {
 
 ; The settings window: the typed-in values (webhook, user ID ...). Opened from the Settings button.
 BuildSettings() {
-    global SetGui, AppCtl, BtnMap, WebhookUrl, DiscordUserId, MainMacroName, ConfirmMs, PrivateServerCode, StuckMinutes, StuckSecs, HealInjuries, FritzRevive
+    global SetGui, AppCtl, BtnMap, WebhookUrl, DiscordUserId, MainMacroName, ConfirmMs, PrivateServerCode, StuckMinutes, StuckSecs, HealInjuries, FritzRevive, FaceForwardSpawn
     g := Gui("+AlwaysOnTop", "AOTR Macro settings")
     SetGui := g
     g.BackColor := "11131A"
@@ -4285,7 +4297,10 @@ BuildSettings() {
     AppCtl["heal"] := hc
     fc := g.AddCheckbox("xm y+8 w340 cE8EAF0 " (FritzRevive ? "Checked" : ""), "I play Fritz (has revives): restart the macro 1.5 s after YOU DIED")
     AppCtl["fritz"] := fc
+    ffc := g.AddCheckbox("xm y+8 w340 cE8EAF0 " (FaceForwardSpawn ? "Checked" : ""), "Auto face forward on spawn (Outskirts)")
+    AppCtl["facefwd"] := ffc
     AppCtl["upd_btn"] := SBtn(g, "Check for updates (you have UPDATE " ScriptVersion ")", "xm y+18 w340 h34", () => UpdateCheck(true))
+    SBtn(g, "Test face forward (Ctrl+Shift+F5)", "xm y+10 w340 h34", () => TestFaceForward())
     SBtn(g, "Ping options (what pings you)", "xm y+10 w340 h34", () => PingPicker())
     SBtn(g, "Save diagnostics (for support)", "xm y+10 w340 h34", () => SaveDiagnostics())
     SBtn(g, "Pin window here", "xm y+10 w165 h34", () => PinHere())
@@ -4457,7 +4472,7 @@ OpenLog() {
 }
 
 SaveAppSettings() {
-    global AppCtl, WebhookUrl, DiscordUserId, MainMacroName, ConfirmMs, IniFile, mainHwnd, PrivateServerCode, StuckMinutes, StuckSecs, HealInjuries, FritzRevive, lastRoundTick
+    global AppCtl, WebhookUrl, DiscordUserId, MainMacroName, ConfirmMs, IniFile, mainHwnd, PrivateServerCode, StuckMinutes, StuckSecs, HealInjuries, FritzRevive, FaceForwardSpawn, lastRoundTick
     sm := 0
     ss := 0
     try sm := Integer(AppCtl["stuck"].Value)
@@ -4483,6 +4498,8 @@ SaveAppSettings() {
     try IniWrite(HealInjuries ? "1" : "0", IniFile, "opts", "HealInjuries")
     FritzRevive := AppCtl["fritz"].Value ? true : false
     try IniWrite(FritzRevive ? "1" : "0", IniFile, "opts", "FritzRevive")
+    FaceForwardSpawn := AppCtl["facefwd"].Value ? true : false
+    try IniWrite(FaceForwardSpawn ? "1" : "0", IniFile, "opts", "FaceForwardSpawn")
     PrivateServerCode := Trim(AppCtl["psc"].Value)
     try IniWrite(PrivateServerCode, IniFile, "app", "PrivateServerCode")
     WebhookUrl := Trim(AppCtl["hook"].Value)
@@ -4506,9 +4523,9 @@ SaveAppSettings() {
 }
 
 Watch() {
-    global fired, goneSince, lastRoundTick, AutoStartEnd, lastRetryClick, startWaiting, runStart, busyReconnect, DuoClicks, MacroPlaying, BuiltIn
+    global fired, goneSince, lastRoundTick, AutoStartEnd, lastRetryClick, startWaiting, runStart, busyReconnect, DuoClicks, MacroPlaying, BuiltIn, FaceForwardBusy
     static lastSk := 0
-    if (busyReconnect || ScriptPaused)
+    if (busyReconnect || ScriptPaused || FaceForwardBusy)
         return
     if (A_TickCount - lastSk >= 100) {     ; the watcher runs the SKIP look too, so a busy / delayed SkipTick can never leave a cutscene unskipped
         lastSk := A_TickCount
@@ -6328,8 +6345,15 @@ StartMainAfterLoading() {
             RejoinLog("retry: still on the win/fail screen, no objectives seen; retrying the click")
             return
         }
-        if (r = "timeout")                 ; no panel seen, but not on the end screen either: start anyway (as before)
+        if (r = "timeout") {               ; no panel seen, but not on the end screen either: start anyway (as before)
+            try {
+                if HudNow()
+                    AlignOutskirtsSpawn("timeout", false, true)
+            }
+            if (busyReconnect || ScriptPaused)
+                return
             fastStartResult := FastStartMain()
+        }
         res := (fastStartResult = "blind") ? -1 : ConfirmStarted()
         RejoinLog("objectives (" r "), F8: " fastStartResult ", main macro start result: " res)
     } finally {
@@ -6438,8 +6462,12 @@ WaitMatchReady(maxMs := 150000, abortOnBusy := false, pressOnSight := false) {
                 seen := HudNow()           ; fallback: the slow full-screen look
             }
             if seen {
-                if pressOnSight
+                if pressOnSight {
+                    try AlignOutskirtsSpawn("objectives", false, abortOnBusy)
+                    if (ScriptPaused || (abortOnBusy && busyReconnect))
+                        return "busy"
                     fastStartResult := FastStartMain()   ; F8 FIRST, logging and checks come after
+                }
                 RejoinLog("objectives panel seen after " (A_TickCount - t) " ms: starting the macro (F8: " (pressOnSight ? fastStartResult : "not pressed here") ")")
                 return "objectives"
             }
@@ -6540,6 +6568,648 @@ HudFastOnce() {
     r := HudFastLook(hf)
     HudFastClose(hf)
     return (r = 1)
+}
+
+; ---- Outskirts spawn camera auto-align (faces forward before starting macro) -------------------
+; Uses the Outskirts spawn platform landmarks (works with both FOG ON and FOG OFF, without Shift Lock):
+;   1) The brown wooden deck directly in front of spawn: its far edge is horizontal (slope ~ 0) when
+;      facing straight forward, tilts down-right (slope > 0) when facing left, and tilts up-right
+;      (slope < 0) when facing right.
+;   2) The left & right rows of tall grey gas canisters along the deck edges: balanced on left/right
+;      with an open center gap when facing forward, asymmetric or blocking the center when off-angle.
+; Turns the camera via Right-Click hold + relative mouse_event (keeps Shift Lock OFF), with automatic
+; fallback to Right-Click MouseMove drag or Left/Right arrow keys if a turn moves 0 pixels (e.g. RDP).
+OutskirtsViewport() {
+    global WinMode, WX, WY, WW, WH
+    if WinMode {
+        if (WW < 200 || WH < 200)
+            return 0
+        return {x: WX + 2, y: WY + 31, w: WW - 4, h: WH - 33}
+    }
+    if (A_ScreenWidth < 200 || A_ScreenHeight < 200)
+        return 0
+    return {x: 0, y: 0, w: A_ScreenWidth, h: A_ScreenHeight}
+}
+
+OutskirtsIsWood(c) {
+    r := (c >> 16) & 0xFF
+    g := (c >> 8) & 0xFF
+    b := c & 0xFF
+    if (r > 140 && g > 105 && b < 85 && (r - b) > 45)      ; exclude gold UI & REFILLS border
+        return false
+    return (r >= 50 && r <= 190 && g >= 35 && g <= 155 && b >= 20 && b <= 138
+        && (r - g) >= 4 && (r - b) >= 6 && (r - b) <= 70)
+}
+
+OutskirtsIsCanister(c) {
+    r := (c >> 16) & 0xFF
+    g := (c >> 8) & 0xFF
+    b := c & 0xFF
+    sum := r + g + b
+    return (sum >= 18 && sum <= 415 && r <= 135 && g <= 145 && b <= 158
+        && (r - b) <= 6 && (g - b) <= 6 && (b - r) <= 48)
+}
+
+OutskirtsIsSky(c) {
+    r := (c >> 16) & 0xFF
+    g := (c >> 8) & 0xFF
+    b := c & 0xFF
+    return ((r + g + b) >= 330 && b >= 115)
+}
+
+OutskirtsMedian(arr) {
+    n := arr.Length
+    if (n = 0)
+        return 0.0
+    a := arr.Clone()
+    i := 2
+    while (i <= n) {
+        v := a[i]
+        j := i - 1
+        while (j >= 1 && a[j] > v) {
+            a[j + 1] := a[j]
+            j -= 1
+        }
+        a[j + 1] := v
+        i += 1
+    }
+    return a[(n + 1) // 2]
+}
+
+OutskirtsScan(vp) {
+    empty := {ok: false, dark: true, sig: [], tankL: 0, tankM: 0, tankR: 0
+        , woodL: 0, woodR: 0, woodTot: 0, woodMedY: 0.58
+        , slopeValid: false, slope: 0.0, skyPct: 0, lowSkyPct: 0
+        , brightL: 0, brightR: 0, aligned: false, inFwd: false, err: 0.0}
+    gr := GrabRect(vp.x, vp.y, vp.w, vp.h)
+    if !IsObject(gr)
+        return empty
+    try {
+        ; 24-point scene signature spanning sky, canisters, horizon and wooden deck
+        sig := []
+        darkSum := 0
+        for ny in [0.22, 0.34, 0.48, 0.60, 0.70, 0.78] {
+            py := vp.y + Round(ny * vp.h)
+            for nx in [0.12, 0.28, 0.72, 0.88] {
+                px := vp.x + Round(nx * vp.w)
+                c := GrabPx(gr, px, py)
+                sig.Push(c)
+                darkSum += ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF)
+            }
+        }
+        if ((darkSum / 72.0) < 42.0) {     ; loading fade-in / black screen: wait before reading
+            empty.ok := true
+            empty.sig := sig
+            return empty
+        }
+
+        ; Pass 1: find the brown wooden deck top edge across 35 columns at 2-px vertical precision (skipping center avatar)
+        cols := 35
+        yStep := Max(1, Round(vp.h / 300.0))
+        yStart := vp.y + Round(0.40 * vp.h)
+        woodTop := Map()
+        woodRaw := []
+        i := 0
+        while (i < cols) {
+            nx := 0.04 + i * (0.90 / (cols - 1))
+            if (nx < 0.36 || nx > 0.62) {
+                px := vp.x + Round(nx * vp.w)
+                maxNy := (nx >= 0.30 && nx <= 0.72) ? 0.80 : 0.92
+                yEnd := vp.y + Min(vp.h - 1, Round(maxNy * vp.h))
+                run := 0
+                firstY := -1
+                wHits := 0
+                py := yStart
+                while (py <= yEnd) {
+                    if OutskirtsIsWood(GrabPx(gr, px, py)) {
+                        wHits += 1
+                        run += 1
+                        if (run = 2 && firstY < 0)
+                            firstY := py - yStep
+                    } else {
+                        run := 0
+                    }
+                    py += yStep
+                }
+                if (wHits >= 2 && firstY > 0) {
+                    nyF := (firstY - vp.y) / Float(vp.h)
+                    woodTop[i] := nyF
+                    woodRaw.Push(nyF)
+                }
+            }
+            i += 1
+        }
+        woodMedY := (woodRaw.Length > 0) ? OutskirtsMedian(woodRaw) : 0.58
+
+        ; Adaptive canister band sits directly above the detected wooden deck horizon
+        bandBot := Min(0.76, Max(0.48, woodMedY - 0.03))
+        bandTop := Max(0.30, bandBot - 0.20)
+
+        ; Pass 2: detect vertical grey gas canister columns across left / middle / right zones
+        tankL := 0
+        tankM := 0
+        tankR := 0
+        tankCol := Map()
+        i := 0
+        while (i < cols) {
+            nx := 0.04 + i * (0.90 / (cols - 1))
+            px := vp.x + Round(nx * vp.w)
+            inHeadX := (nx >= 0.39 && nx <= 0.59)
+            tHits := 0
+            tTot := 0
+            k := 0
+            while (k < 9) {
+                ny := bandTop + k * ((bandBot - bandTop) / 8.0)
+                if !(inHeadX && ny >= 0.45) {
+                    py := vp.y + Round(ny * vp.h)
+                    tTot += 1
+                    if OutskirtsIsCanister(GrabPx(gr, px, py))
+                        tHits += 1
+                }
+                k += 1
+            }
+            isT := (tTot >= 3 && (tHits * 2 >= tTot))
+            tankCol[i] := isT
+            if isT {
+                if (nx < 0.35)
+                    tankL += 1
+                else if (nx > 0.65)
+                    tankR += 1
+                else
+                    tankM += 1
+            }
+            i += 1
+        }
+
+        ; Clean wood edge points: no canister directly above AND pixel 3% above edge is not pitch-dark (skips REFILLS pill / shadow)
+        cleanPts := []
+        woodL := 0
+        woodR := 0
+        i := 0
+        while (i < cols) {
+            if woodTop.Has(i) {
+                nx := 0.04 + i * (0.90 / (cols - 1))
+                if (nx < 0.50)
+                    woodL += 1
+                else
+                    woodR += 1
+                if !(tankCol.Has(i) && tankCol[i]) {
+                    px := vp.x + Round(nx * vp.w)
+                    aboveY := vp.y + Round(Max(0.05, woodTop[i] - 0.03) * vp.h)
+                    if (GrabSum(GrabPx(gr, px, aboveY)) >= 115)
+                        cleanPts.Push([nx, woodTop[i]])
+                }
+            }
+            i += 1
+        }
+
+        ; Robust Theil-Sen median slope of the wooden deck far edge (dx >= 0.10)
+        slopes := []
+        a := 1
+        while (a <= cleanPts.Length) {
+            b := a + 1
+            while (b <= cleanPts.Length) {
+                dx := cleanPts[b][1] - cleanPts[a][1]
+                if (dx >= 0.10)
+                    slopes.Push((cleanPts[b][2] - cleanPts[a][2]) / dx)
+                b += 1
+            }
+            a += 1
+        }
+        slopeValid := (slopes.Length >= 4)
+        slope := slopeValid ? OutskirtsMedian(slopes) : 0.0
+
+        ; Open daytime sky check in upper-center (below top-left Roblox bar & left of OBJECTIVES)
+        skyHits := 0
+        skyTot := 0
+        si := 0
+        while (si < 12) {
+            nx := 0.22 + si * (0.54 / 11.0)
+            px := vp.x + Round(nx * vp.w)
+            sk := 0
+            while (sk < 4) {
+                ny := 0.18 + sk * 0.05
+                py := vp.y + Round(ny * vp.h)
+                skyTot += 1
+                if OutskirtsIsSky(GrabPx(gr, px, py))
+                    skyHits += 1
+                sk += 1
+            }
+            si += 1
+        }
+        skyPct := Round(100.0 * skyHits / Max(1, skyTot))
+
+        ; Left vs right horizon brightness (tie-breaker when spawned sideways) + lower-band sky check (pitched-up recovery)
+        brightL := 0
+        brightR := 0
+        for ny in [0.42, 0.50, 0.58] {
+            py := vp.y + Round(ny * vp.h)
+            for nx in [0.10, 0.18, 0.26, 0.34] {
+                c := GrabPx(gr, vp.x + Round(nx * vp.w), py)
+                brightL += ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF)
+            }
+            for nx in [0.66, 0.74, 0.82, 0.90] {
+                c := GrabPx(gr, vp.x + Round(nx * vp.w), py)
+                brightR += ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF)
+            }
+        }
+        lowSkyHits := 0
+        lowSkyTot := 0
+        for ny in [0.60, 0.68, 0.76] {
+            py := vp.y + Round(ny * vp.h)
+            for nx in [0.12, 0.22, 0.32, 0.68, 0.78, 0.88] {
+                lowSkyTot += 1
+                if OutskirtsIsSky(GrabPx(gr, vp.x + Round(nx * vp.w), py))
+                    lowSkyHits += 1
+            }
+        }
+        lowSkyPct := Round(100.0 * lowSkyHits / Max(1, lowSkyTot))
+
+        woodTot := woodL + woodR
+        cleanN := cleanPts.Length
+        ; Position-invariant strict straight-forward check (works from far-back concrete, far-left/right, or front wood edge):
+        ; open sky above + unobstructed dead-horizontal wood far edge (|slope| <= 0.024) + center not blocked by canister wall.
+        aligned := (skyPct >= 45 && woodTot >= 5 && cleanN >= 5 && slopeValid && Abs(slope) <= 0.024 && tankM <= 5)
+        inFwd := (skyPct >= 40 && woodTot >= 5 && cleanN >= 4 && slopeValid && tankM <= 6)
+        ; Pure wood-edge slope error (position-invariant): + = looking LEFT -> turn RIGHT (+dx), - = looking RIGHT -> turn LEFT (-dx)
+        err := slopeValid ? (slope * 10.0) : 0.0
+
+        return {ok: true, dark: false, sig: sig, tankL: tankL, tankM: tankM, tankR: tankR
+            , woodL: woodL, woodR: woodR, woodTot: woodTot, woodMedY: woodMedY, cleanN: cleanN
+            , slopeValid: slopeValid, slope: slope, skyPct: skyPct, lowSkyPct: lowSkyPct
+            , brightL: brightL, brightR: brightR, aligned: aligned, inFwd: inFwd, err: err}
+    } finally {
+        FreeGrab(gr)
+    }
+}
+
+OutskirtsSceneDiff(sigA, sigB) {
+    if (!IsObject(sigA) || !IsObject(sigB) || sigA.Length = 0 || sigA.Length != sigB.Length)
+        return 999.0
+    tot := 0
+    i := 1
+    while (i <= sigA.Length) {
+        a := sigA[i]
+        b := sigB[i]
+        tot += Abs(((a >> 16) & 0xFF) - ((b >> 16) & 0xFF))
+        tot += Abs(((a >> 8) & 0xFF) - ((b >> 8) & 0xFF))
+        tot += Abs((a & 0xFF) - (b & 0xFF))
+        i += 1
+    }
+    return tot / (sigA.Length * 3.0)
+}
+
+; Parks the cursor in the safe open-sky anchor and waits so Roblox finishes processing cursor arrival
+; BEFORE any Right-Click hold (prevents cursor-jump delta from pitching the camera up at the sky).
+OutskirtsParkCursor(vp) {
+    ax := vp.x + vp.w // 2
+    ay := vp.y + Round(vp.h * 0.34)
+    MouseMove(ax - 3, ay, 0)
+    Sleep 15
+    MouseMove(ax, ay, 0)
+    Sleep 105
+    return {x: ax, y: ay}
+}
+
+; Nudges camera pitch down if it somehow started staring straight up at the sky.
+OutskirtsPitchDown(vp, dy := 55) {
+    EnsureRobloxFocus()
+    OutskirtsParkCursor(vp)
+    Critical("On")
+    Click("Right Down")
+    try {
+        Sleep 45
+        rem := dy
+        while (rem > 0) {
+            step := Min(14, rem)
+            DllCall("mouse_event", "UInt", 0x0001, "Int", 0, "Int", step, "UInt", 0, "UPtr", 0)
+            rem -= step
+            Sleep 10
+        }
+        Sleep 25
+    } finally {
+        Click("Right Up")
+        Critical("Off")
+    }
+    Sleep 60
+}
+
+; Rotates the Roblox camera horizontally without using Shift Lock.
+; dx > 0 turns RIGHT, dx < 0 turns LEFT.
+; method: 1 = Click("Right Down") + pure relative mouse_event (dy = 0, proven in AOTR),
+;         2 = Click("Right Down") + exact single-step locked MouseMove (dy = 0),
+;         3 = Left/Right arrow keys fallback.
+OutskirtsTurnCamera(vp, dx, method := 1, &parked := false) {
+    if (dx = 0)
+        return
+    EnsureRobloxFocus()
+    if (method = 1) {
+        if !parked {
+            OutskirtsParkCursor(vp)
+            parked := true
+        }
+        Critical("On")                     ; block all background timers while RButton is held so nothing can yank the mouse
+        Click("Right Down")
+        try {
+            Sleep 40
+            rem := dx
+            while (rem != 0) {
+                step := (Abs(rem) > 18) ? (rem > 0 ? 18 : -18) : rem
+                DllCall("mouse_event", "UInt", 0x0001, "Int", step, "Int", 0, "UInt", 0, "UPtr", 0)
+                rem -= step
+                Sleep 8
+            }
+            Sleep 22
+        } finally {
+            Click("Right Up")
+            Critical("Off")
+        }
+    } else if (method = 2) {
+        if !parked {
+            OutskirtsParkCursor(vp)
+            parked := true
+        }
+        Critical("On")
+        Click("Right Down")
+        try {
+            Sleep 40
+            lx := 0
+            ly := 0
+            MouseGetPos(&lx, &ly)
+            rem := dx
+            while (rem != 0) {
+                step := (Abs(rem) > 14) ? (rem > 0 ? 14 : -14) : rem
+                cx := 0
+                cy := 0
+                MouseGetPos(&cx, &cy)
+                tx := Max(vp.x + 35, Min(vp.x + vp.w - 35, cx + step))
+                MouseMove(tx, ly, 0)       ; lock Y strictly to ly so dy is always 0
+                rem -= step
+                Sleep 22
+            }
+            Sleep 22
+        } finally {
+            Click("Right Up")
+            Critical("Off")
+        }
+        parked := false                    ; cursor may have shifted horizontally: re-park calmly if needed next turn
+    } else {
+        k := (dx > 0) ? "Right" : "Left"
+        ms := Max(30, Min(320, Round(Abs(dx) * 2.4)))
+        Send("{" k " down}")
+        try {
+            Sleep ms
+        } finally {
+            Send("{" k " up}")
+        }
+    }
+    Sleep 55                               ; let Roblox render the rotated frame before the next scan
+}
+
+AlignOutskirtsSpawn(reason := "spawn", manualTest := false, abortOnBusy := false) {
+    global FaceForwardSpawn, FaceForwardBusy, FaceForwardLastT, OutskirtsTurnMethod, CurMap, ScriptPaused, busyReconnect, WinMode
+    if FaceForwardBusy
+        return "busy"
+    if !manualTest {
+        if (!FaceForwardSpawn || CurMap != "Outskirts")
+            return "skip"
+        if (ScriptPaused || (abortOnBusy && busyReconnect))
+            return "abort"
+        if (A_TickCount - FaceForwardLastT < 1500)
+            return "recent"
+    }
+    if !RobloxRunning()
+        return "no_roblox"
+    if WinMode
+        try LatchRoblox(false)
+    vp := OutskirtsViewport()
+    if !IsObject(vp)
+        return "no_win"
+    FaceForwardBusy := true
+    t0 := A_TickCount
+    turns := 0
+    turnMethod := OutskirtsTurnMethod
+    status := "timeout"
+    trace := ""
+    st := {ok: false, dark: true, sig: [], tankL: 0, tankM: 0, tankR: 0, woodL: 0, woodR: 0, woodTot: 0, slope: 0.0, slopeValid: false, skyPct: 0, lowSkyPct: 0}
+    try {
+        EnsureRobloxFocus()
+        ; Wait briefly if the loading screen is still fading out to the 3D world
+        if !manualTest {
+            fadeEnd := A_TickCount + 1200
+            while (A_TickCount < fadeEnd) {
+                if (ScriptPaused || (abortOnBusy && busyReconnect) || !RobloxRunning())
+                    return "abort"
+                st := OutskirtsScan(vp)
+                if (st.ok && !st.dark)
+                    break
+                Sleep 40
+            }
+            Sleep 220                      ; let AOTR finish setting the spawn camera before we touch it
+        }
+        inSweep := false
+        sweepDir := 0
+        sweepSteps := 0
+        sweepFlipped := false
+        prevErr := 0.0
+        prevSlope := 0.0
+        prevInFwd := false
+        estGain := 0.0                     ; measured err-change per unit dx (auto-calibrates to user sensitivity!)
+        flips := 0
+        noMoveStreak := 0
+        pitchFixes := 0
+        parked := false
+        prevSt := 0
+        lastDx := 0
+        loopT0 := A_TickCount
+        iter := 0
+        badFrames := 0
+        while (iter < 24 && badFrames < 16 && (A_TickCount - loopT0) < 4500) {
+            if (!manualTest && (ScriptPaused || (abortOnBusy && busyReconnect) || !RobloxRunning())) {
+                status := "abort"
+                break
+            }
+            if (!manualTest && iter > 0) {
+                try {
+                    if EndScreen() {
+                        status := "end_screen"
+                        break
+                    }
+                }
+            }
+            st := OutskirtsScan(vp)
+            if (!st.ok || st.dark) {
+                Sleep 50
+                badFrames += 1
+                continue
+            }
+            badFrames := 0
+            ; Check whether the previous turn actually moved the camera; switch method only on genuine zero motion
+            if (turns > 0 && IsObject(prevSt)) {
+                diff := OutskirtsSceneDiff(prevSt.sig, st.sig)
+                sameView := (diff < 0.9 && st.tankL = prevSt.tankL && st.tankR = prevSt.tankR
+                    && st.woodL = prevSt.woodL && st.woodR = prevSt.woodR
+                    && Abs(st.slope - prevSt.slope) < 0.010)
+                if sameView {
+                    if (turnMethod < 3) {
+                        turnMethod += 1
+                        OutskirtsTurnMethod := turnMethod
+                        parked := false
+                        RejoinLog("outskirts align: method " (turnMethod - 1) " did not move camera (diff=" Format("{:.2f}", diff) "), switching to method " turnMethod)
+                        prevSt := st
+                        OutskirtsTurnCamera(vp, lastDx, turnMethod, &parked)
+                        turns += 1
+                        iter += 1
+                        continue
+                    } else {
+                        noMoveStreak += 1
+                        if (noMoveStreak >= 3) {
+                            status := "no_cam_move"
+                            break
+                        }
+                    }
+                } else {
+                    noMoveStreak := 0
+                    OutskirtsTurnMethod := turnMethod
+                }
+            }
+            ; Recover if camera somehow started pitched straight up at clouds (zero wood & zero tanks, lower screen is sky)
+            if (st.woodTot = 0 && (st.tankL + st.tankM + st.tankR) <= 2 && st.lowSkyPct >= 70 && pitchFixes < 3) {
+                pitchFixes += 1
+                parked := false
+                OutskirtsPitchDown(vp, 65)
+                trace .= " p" pitchFixes
+                iter += 1
+                continue
+            }
+            if st.aligned {
+                if (!manualTest && turns = 0) {
+                    ; Already forward on spawn: brief confirm so a late spawn camera snap isn't missed
+                    Sleep 80
+                    st2 := OutskirtsScan(vp)
+                    if (st2.ok && !st2.dark && !st2.aligned) {
+                        st := st2
+                    } else {
+                        if (st2.ok && !st2.dark)
+                            st := st2
+                        status := "aligned"
+                        break
+                    }
+                } else {
+                    status := "aligned"
+                    break
+                }
+            }
+            if st.inFwd {
+                inSweep := false
+                err := st.err
+                ; Adaptive secant gain estimation from previous forward-zone turn
+                if (prevInFwd && lastDx != 0) {
+                    dErr := prevErr - err
+                    if ((dErr * lastDx) > 0 && Abs(dErr) >= 0.15) {
+                        meas := dErr / lastDx
+                        estGain := (estGain > 0.0) ? (estGain * 0.4 + meas * 0.6) : meas
+                    }
+                }
+                overshot := (prevInFwd && prevErr != 0.0 && ((err > 0 && prevErr < 0) || (err < 0 && prevErr > 0)))
+                if overshot {
+                    flips += 1
+                    if (flips >= 2 && (!st.slopeValid || Abs(st.slope) <= 0.032)) {
+                        status := "aligned (settled)"
+                        break
+                    }
+                }
+                if (st.slopeValid && Abs(st.slope) <= 0.028 && turns >= 3 && prevInFwd && flips >= 1 && Abs(st.slope) <= Abs(prevSlope) + 0.008) {
+                    status := "aligned (flat edge)"
+                    break
+                }
+                if (estGain > 0.0) {
+                    rawMag := Abs(err / estGain) * 0.90
+                    if overshot
+                        rawMag := Min(rawMag, Abs(lastDx) * 0.45)
+                    mag := Max(6, Min(180, Round(rawMag)))
+                } else {
+                    ; Calibrated initial probe (~950 px per 1.0 slope based on live AOTR mouse_event telemetry)
+                    mag := Max(18, Min(165, Round(Abs(st.slope) * 950.0)))
+                }
+                dx := (err >= 0 ? 1 : -1) * mag
+                prevErr := err
+                prevSlope := st.slope
+                prevInFwd := true
+            } else {
+                prevInFwd := false
+                ; Spawned sideways / far off-angle: pick smartest direction and sweep until deck + open gap appear
+                if !inSweep {
+                    if (Abs(st.tankL - st.tankR) >= 2)
+                        sweepDir := (st.tankL > st.tankR) ? 1 : -1
+                    else if (Abs(st.woodL - st.woodR) >= 3)
+                        sweepDir := (st.woodR > st.woodL) ? 1 : -1
+                    else if (st.slopeValid && Abs(st.slope) >= 0.04)
+                        sweepDir := (st.slope > 0) ? 1 : -1
+                    else
+                        sweepDir := (st.brightR >= st.brightL) ? 1 : -1
+                    inSweep := true
+                    sweepSteps := 0
+                    sweepFlipped := false
+                }
+                if (!sweepFlipped && sweepSteps >= 7) {
+                    sweepDir := -sweepDir
+                    sweepFlipped := true
+                    sweepSteps := 0
+                }
+                dx := sweepDir * 140
+                sweepSteps += 1
+            }
+            if (StrLen(trace) < 180)
+                trace .= " " (turns + 1) ":" dx "(" (st.slopeValid ? Format("{:+.2f}", st.slope) : "na") "," st.tankL "/" st.tankR ")"
+            prevSt := st
+            lastDx := dx
+            OutskirtsTurnCamera(vp, dx, turnMethod, &parked)
+            turns += 1
+            iter += 1
+        }
+        ; Always re-scan after the final turn so log & tooltip reflect what is actually on screen now
+        if (turns > 0 && status != "aligned" && status != "abort") {
+            stEnd := OutskirtsScan(vp)
+            if (stEnd.ok && !stEnd.dark) {
+                st := stEnd
+                if st.aligned
+                    status := "aligned"
+            }
+        }
+        elapsed := A_TickCount - t0
+        slpTxt := st.slopeValid ? Format("{:+.3f}", st.slope) : "n/a"
+        RejoinLog("outskirts align (" reason "): " status " in " turns " turn(s), " elapsed " ms [m=" turnMethod " T=" st.tankL "/" st.tankM "/" st.tankR " W=" st.woodL "/" st.woodR " slp=" slpTxt " sky=" st.skyPct "%]" (trace != "" ? " |" trace : ""))
+        return {status: status, turns: turns, ms: elapsed, method: turnMethod, st: st}
+    } finally {
+        FaceForwardBusy := false
+        if (!manualTest && status != "abort")
+            FaceForwardLastT := A_TickCount
+    }
+}
+
+TestFaceForward() {
+    global SetGui, CurMap
+    try {
+        if IsObject(SetGui)
+            SetGui.Hide()
+    }
+    try KeyWait("F5", "T0.8")
+    try KeyWait("Ctrl", "T0.8")
+    try KeyWait("Shift", "T0.8")
+    Sleep 120
+    res := AlignOutskirtsSpawn("manual test", true)
+    if IsObject(res) {
+        st := res.st
+        slpTxt := st.slopeValid ? Format("{:+.3f}", st.slope) : "n/a"
+        msg := "Outskirts face forward: " res.status " (" res.turns " turn(s), " res.ms " ms, m=" res.method ")`nT=" st.tankL "/" st.tankM "/" st.tankR "  W=" st.woodL "/" st.woodR "  slope=" slpTxt "  sky=" st.skyPct "%"
+        if (CurMap != "Outskirts")
+            msg .= "`n(Note: auto-align on spawn only runs while Outskirts is selected)"
+        ToolTip(msg, TipX(), TipY(10))
+    } else {
+        ToolTip("Outskirts face forward: " res, TipX(), TipY(10))
+    }
+    SetTimer(() => ToolTip(), -5000)
 }
 
 ; Presses F8 right now. F8 is a toggle, so if TinyTask says the main macro is ALREADY playing it does nothing.
@@ -7446,6 +8116,7 @@ FinishRejoin() {
         r := (fastStartResult = "blind") ? 1 : ConfirmStarted()
         fastStartResult := ""
     } else {
+        try AlignOutskirtsSpawn("rejoin", false, false)
         r := EnsureMain(true)
         if (r = -1)
             PressKey("F8")
@@ -8093,12 +8764,12 @@ DpiWarn() {
 
 ; Settings > Save diagnostics: one text file + screenshot to send when something does not work.
 SaveDiagnostics() {
-    global IniFile, LogFile, WinMode, WX, WY, WW, WH, CurMap, ModifiersWanted, KeyChest, BuiltIn, UseVip, AutoStartEnd, WebhookUrl, GamePlaceId, MacroActive
+    global IniFile, LogFile, WinMode, WX, WY, WW, WH, CurMap, ModifiersWanted, KeyChest, BuiltIn, UseVip, AutoStartEnd, WebhookUrl, GamePlaceId, MacroActive, FaceForwardSpawn
     t := "AOTR MACRO DIAGNOSTICS " FormatTime(, "yyyy-MM-dd HH:mm:ss") "`n"
     t .= "AutoHotkey " A_AhkVersion "   Windows " A_OSVersion "   admin: " (A_IsAdmin ? "yes" : "NO") "`n"
     t .= "Screen " A_ScreenWidth "x" A_ScreenHeight "   display scale " Round(A_ScreenDPI / 96 * 100) "%`n"
     t .= "Roblox window: " WX "," WY " size " WW "x" WH "   WinMode " WinMode "`n"
-    t .= "Selected: " CurMap "   macro: " MacroActive "   built-in: " BuiltIn "   VIP join: " UseVip "   auto retry: " AutoStartEnd "`n"
+    t .= "Selected: " CurMap "   macro: " MacroActive "   built-in: " BuiltIn "   VIP join: " UseVip "   auto retry: " AutoStartEnd "   face fwd: " FaceForwardSpawn "`n"
     mods := ""
     for m in ModifiersWanted
         mods .= m ", "
